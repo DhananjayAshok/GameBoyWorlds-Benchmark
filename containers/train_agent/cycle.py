@@ -119,6 +119,12 @@ def commit_leftovers(why):
         log(f"committed uncommitted harness work {why}")
 
 
+def log_lint(when):
+    names = lib.lint()
+    if names:
+        log(f"undefined names in the harness {when}: {names[:20]}")
+
+
 def restore_harness(start_sha):
     lib.git("checkout", "--", ".", check=False)
     lib.git("clean", "-fdq", check=False)
@@ -356,6 +362,9 @@ class Controller:
             return {"ok": False, "error": f"this issue has used its {lib.TESTS_PER_ISSUE} short tests"}
         if lib.dirty():
             return {"ok": False, "error": "the harness has uncommitted changes; commit the fix before testing it"}
+        names = lib.lint()
+        if names:
+            return {"ok": False, "error": lib.lint_error(names)}
         for part in ("test", "stop"):
             if len(str(request.get(part) or "").strip()) < 20:
                 return {"ok": False, "error": f"--{part} must say concretely what to look for"}
@@ -459,6 +468,7 @@ class Controller:
         self.state["pid"] = f"p{self.state['cycle']:03d}_{short(game)}"
         self.save()
         commit_leftovers("at the start of a playthrough")
+        log_lint(f"at the start of {self.pid}")
         latest = self.latest_checkpoint(game)
         self.set_context(pid=self.pid, game=game, latest=latest)
         note = ""
@@ -705,6 +715,7 @@ class Controller:
         lib.write_jsonl(self.play_dir(f"{name}.jsonl"), rows)
         self.render_issues(name, "Issues" if name == "issues" else "Larger issues")
         log(f"{row['id']} of {self.pid}: {fix['status']}, commits {[c[:10] for c in fix['commits']]}, tests {tests}")
+        log_lint(f"after {row['id']} of {self.pid}")
 
     def solve_all(self, name, step, limit):
         while True:
@@ -830,6 +841,7 @@ class Controller:
 
 def main():
     controller = Controller()
+    lib.lint()
     log(f"controller started at cycle {controller.state['cycle']}, phase {controller.state['phase']}")
     try:
         controller.loop()
