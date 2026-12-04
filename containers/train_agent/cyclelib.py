@@ -121,6 +121,20 @@ def commits_between(start, end="HEAD"):
     return [line for line in git("rev-list", "--reverse", f"{start}..{end}").splitlines() if line]
 
 
+def lint():
+    files = [path for path in git("ls-files", "*.py").splitlines() if os.path.exists(os.path.join(HARNESS, path))]
+    out = subprocess.run([PYTHON, os.path.join(HERE, "lint.py"), *files], cwd=HARNESS, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"the undefined-name check did not run: {out.stderr.strip()[-500:]}")
+    return [line for line in out.stdout.splitlines() if line]
+
+
+def lint_error(rows):
+    shown = "; ".join(rows[:20]) + (f"; and {len(rows) - 20} more" if len(rows) > 20 else "")
+    return (f"the harness has {len(rows)} undefined name(s) or syntax error(s), which would crash or silently break "
+            f"a run: {shown}. Fix every one and commit, including any that were there before this step")
+
+
 def taxonomy():
     with open(TAXONOMY) as f:
         text = f.read()
@@ -709,6 +723,9 @@ def validate_fix(draft, context):
                       + (f"; missing {missing}" if missing else ""))
     if dirty():
         errors.append("the harness has uncommitted changes; commit the fix (one commit per fix) or discard them")
+    names = lint()
+    if names:
+        errors.append(lint_error(names))
     tests = context.get("tests", [])
     results = [test_result(tid) for tid in tests]
     made = commits_between(context["start_sha"])

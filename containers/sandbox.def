@@ -83,7 +83,7 @@ PY
     python -m venv /opt/harness
     /opt/harness/bin/pip install --no-cache-dir --no-deps -r /opt/build/harness_requirements.txt
     /opt/harness/bin/pip check
-    /opt/harness/bin/python -c "import numpy, cv2, PIL, matplotlib, openai, anthropic, httpx, click, tqdm, yaml"
+    /opt/harness/bin/python -c "import numpy, cv2, PIL, matplotlib, openai, anthropic, httpx, click, tqdm, yaml, pyflakes"
     /opt/harness/bin/pip freeze > /opt/harness/freeze.txt
 
     # Keep only the interpreter from the build data home, and nothing from the build HOME.
