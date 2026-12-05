@@ -28,6 +28,7 @@ CHECKPOINT_META = "session.json"
 SAVE_NAME = re.compile(r"^[A-Za-z0-9_]{1,128}$")
 VIDEO_ROLL_SECONDS = 60
 STALL_CHECK_STEPS = 25
+STALL_IDLE_SECONDS = 600
 FRAME_INDEX = "frame_index.jsonl"
 
 
@@ -53,6 +54,7 @@ class Session:
         self.stop_after_no_progress = stop_after_no_progress
         self.stalled: Optional[dict] = None
         self._stall_checked = 0
+        self._last_step_at = time.time()
         self.saves_dir = saves_dir
         self.run = run
         self.policy = policy
@@ -235,6 +237,7 @@ class Session:
         self.started = True
         self.last_used = time.time()
         _, info = self.env.reset()
+        self._last_step_at = time.time()
         self._index_frames(kind="reset")
         self.episode_over = False
         self.success = None
@@ -253,6 +256,8 @@ class Session:
                                else "the episode is over", 409)
         # The emulator is live from construction, so a step starts the episode as much as a reset does.
         self.started = True
+        if self._stop_if_idle():
+            return self._payload(info=None, valid=False, error="the episode is over")
         obs, reward, terminated, truncated, info = self.env.step_str(action)
         if obs is None and info is None:
             return self._payload(info=None, valid=False,
@@ -260,6 +265,7 @@ class Session:
         if isinstance(info, dict) and info.get("invalid_action"):
             return self._payload(info=None, valid=False,
                                  error="that action is not available on this screen; see obs.actions")
+        self._last_step_at = time.time()
         self.episode_over = bool(terminated or truncated)
         if self.episode_over and self.is_task:
             self.success = 1.0 if bool(terminated) else 0.0
@@ -279,13 +285,8 @@ class Session:
                 self._stall_checked = self._steps()
                 idle = self.progress.steps_without_progress(steps=self._steps())
                 if idle >= self.stop_after_no_progress:
-                    self.episode_over = True
-                    if self.is_task:
-                        self.success = 0.0
-                    self.stalled = {"steps": self._steps(), "steps_without_progress": idle}
-                    log_info(f"session {self.id} stopped: no new map, event or flag in {idle} steps",
-                             parameters=self._parameters)
-                    self._write_progress(kind="stalled")
+                    self._stop_stalled(detail={"steps_without_progress": idle},
+                                       reason=f"no new map, event or flag in {idle} steps")
         # One high-level action can take many presses, so this counts presses since the last checkpoint.
         if self.episode_over or (self.checkpoint_every and self.label is None
                                  and self._steps() - self._checkpointed_at >= self.checkpoint_every):
@@ -294,6 +295,25 @@ class Session:
         if self.policy.long_running and time.time() - self._video_started >= VIDEO_ROLL_SECONDS:
             self._new_video()
         return self._payload(info=info, action_success=action_success)
+
+    def _stop_stalled(self, *, detail: dict, reason: str) -> None:
+        self.episode_over = True
+        if self.is_task:
+            self.success = 0.0
+        self.stalled = {"steps": self._steps(), **detail}
+        log_info(f"session {self.id} stopped: {reason}", parameters=self._parameters)
+        self._write_progress(kind="stalled")
+
+    def _stop_if_idle(self) -> bool:
+        if not (self.stop_after_no_progress and self.progress) or self.episode_over:
+            return False
+        idle = time.time() - self._last_step_at
+        if idle < STALL_IDLE_SECONDS:
+            return False
+        self._stop_stalled(detail={"seconds_without_step": round(idle)},
+                           reason=f"no valid action on the emulator in {round(idle)} seconds")
+        self.checkpoint()
+        return True
 
     def _index_frames(self, *, kind: str) -> None:
         emulator = self.env._emulator
@@ -320,6 +340,7 @@ class Session:
 
     def observe(self) -> dict:
         self.last_used = time.time()
+        self._stop_if_idle()
         return self._payload(info=None)
 
     def _write_progress(self, *, kind: str, save: Optional[str] = None) -> None:
@@ -382,6 +403,7 @@ class Session:
             self.env.load_custom_state(handle)
         self.episode_over = False
         self.success = None
+        self._last_step_at = time.time()
         return self._payload(info=None)
 
     def close(self) -> None:
