@@ -25,6 +25,7 @@ REPLIES = os.path.join(CYCLE, "replies")
 DELETED = os.path.join(CYCLE, "deleted_checkpoints.jsonl")
 TAXONOMY = os.path.join(HERE, "taxonomy.md")
 PYTHON = "/opt/harness/bin/python"
+DEPLOY = os.environ.get("TRAIN_MODE") == "deploy"
 
 CHECK_SECONDS = int(os.environ.get("TRAIN_CHECK_SECONDS", 300))
 LONG_SECONDS = int(os.environ.get("TRAIN_LONG_SECONDS", 3 * 3600))
@@ -33,6 +34,27 @@ SHORT_CHECK_SECONDS = int(os.environ.get("TRAIN_SHORT_CHECK_SECONDS", 60))
 TESTS_PER_ISSUE = 3
 ISSUES_PER_CYCLE = int(os.environ.get("TRAIN_ISSUES_PER_CYCLE", 5))
 BIG_ISSUES_PER_CYCLE = int(os.environ.get("TRAIN_BIG_ISSUES_PER_CYCLE", 3))
+BATTERY = os.path.join(WORK, "battery")
+FIXES = os.path.join(CYCLE, "fixes.jsonl")
+FIXES_TEXT = os.path.join(CYCLE, "fixes.md")
+CASES = os.path.join(CYCLE, "regressions.jsonl")
+METRICS = os.path.join(CYCLE, "metrics.jsonl")
+METRICS_TEXT = os.path.join(CYCLE, "metrics.md")
+BATTERY_EVERY = int(os.environ.get("TRAIN_BATTERY_EVERY", 4))
+COLD_MINUTES = float(os.environ.get("TRAIN_COLD_MINUTES", 20))
+SCENE_MINUTES = float(os.environ.get("TRAIN_SCENE_MINUTES", 3))
+SCENES_PER_BATTERY = int(os.environ.get("TRAIN_SCENES_PER_BATTERY", 4))
+SCENE_ALIVE_STEPS = 20
+SCENE_MOVED_TILES = 3
+REGRESSION_CASES = int(os.environ.get("TRAIN_REGRESSION_CASES", 3))
+REGRESSION_MAX = 40
+SIDE_RUNS = int(os.environ.get("TRAIN_SIDE_RUNS", 3))
+SETTLE_MINUTES = 30
+QUOTA_MINUTES = 20
+BIG_QUOTA_MINUTES = 60
+HARD_MINUTES = 45
+COUNTED = ("new_tiles", "new_maps", "new_events", "new_flags", "badges", "steps", "levels")
+REACH = "reach_map"
 KEEP_FRACTION = 0.1
 SETUP_KINDS = ("reset", "load", "close")
 LEVELS = ("high", "medium", "low")
@@ -188,10 +210,164 @@ def find_checkpoint(ref):
 
 def progress_records(run):
     rows = []
+    info = (run_info(run) or {}) if DEPLOY else {}
+    begin, end = info.get("started", float("inf")), info.get("ended", float("inf"))
     for path in sorted(glob.glob(os.path.join(PROGRESS, "*.jsonl"))):
         if os.path.basename(path) != "clears.jsonl":
-            rows += [r for r in read_jsonl(path) if r.get("run") == run]
+            rows += [r for r in read_jsonl(path)
+                     if (begin <= r["t"] <= end if DEPLOY else r.get("run") == run)]
     return sorted(rows, key=lambda r: r["t"])
+
+
+def count(value):
+    return value if isinstance(value, int) else len(value or [])
+
+
+def advanced(record):
+    return bool(count(record.get("new_maps")) or count(record.get("new_events")) or count(record.get("new_flags")))
+
+
+def levels(record):
+    return sum(int(m.get("level") or 0) for m in record.get("party") or [])
+
+
+def measure(run, since=0.0, until=None):
+    rows = [r for r in progress_records(run) if since <= r["t"] <= (until or float("inf"))]
+    if not rows:
+        return None
+    begins = [i for i, r in enumerate(rows) if r["kind"] in ("reset", "load")]
+    rows = rows[begins[-1] if begins else 0:]
+    first, last = rows[0], rows[-1]
+    later = rows[1:]
+    return {"steps": last["steps"] - first["steps"],
+            "new_tiles": (last.get("tiles") or 0) - (first.get("tiles") or 0),
+            "new_maps": (last.get("maps_reached") or 0) - (first.get("maps_reached") or 0),
+            "new_events": (last.get("events") or 0) - (first.get("events") or 0),
+            "new_flags": sum(count(r.get("new_flags")) for r in later),
+            "badges": count(last.get("badges")) - count(first.get("badges")),
+            "levels": levels(last) - levels(first),
+            "maps": sorted({r["map"] for r in later if r.get("map")}),
+            "maps_reached": last.get("maps_reached"), "events": last.get("events"),
+            "badges_held": count(last.get("badges")), "at": last.get("map"), "last_step": last["steps"]}
+
+
+def criterion_error(criterion):
+    if not isinstance(criterion, dict):
+        return "the pass criterion is missing"
+    metric = criterion.get("metric")
+    if metric == REACH:
+        if DEPLOY or not isinstance(criterion.get("map"), str) or not criterion["map"].strip():
+            return f"--metric {REACH} needs --map <the map id the server's records use, as in the digest>"
+        return None
+    if metric not in COUNTED:
+        return f"--metric must be one of {list(COUNTED) + [REACH]}"
+    try:
+        if int(criterion.get("at_least")) < 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        return "--at_least must be a whole number of at least 1"
+    return None
+
+
+def criterion_text(criterion):
+    if criterion.get("metric") == REACH:
+        return f"the player reaches map {criterion['map']}"
+    return f"{criterion['metric']} of at least {criterion['at_least']} from where the run starts"
+
+
+def judge(run, criterion):
+    measured = measure(run)
+    if measured is None:
+        return {"met": False, "measured": None}
+    if criterion.get("metric") == REACH:
+        return {"met": criterion["map"] in measured["maps"], "measured": measured}
+    return {"met": measured[criterion["metric"]] >= int(criterion["at_least"]), "measured": measured}
+
+
+def quota(minutes, crashed):
+    if crashed:
+        return 1, 0
+    return (max(1, min(ISSUES_PER_CYCLE, int(minutes // QUOTA_MINUTES) + 1)),
+            min(BIG_ISSUES_PER_CYCLE, int(minutes // BIG_QUOTA_MINUTES)))
+
+
+def line_change(start, end="HEAD"):
+    added = removed = 0
+    for line in git("diff", "--numstat", start, end, "--", "*.py").splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            added += int(parts[0])
+            removed += int(parts[1])
+    return added, removed
+
+
+def harness_lines():
+    total = 0
+    for path in git("ls-files", "*.py").splitlines():
+        try:
+            with open(os.path.join(HARNESS, path), errors="replace") as f:
+                total += sum(1 for _ in f)
+        except OSError:
+            pass
+    return total
+
+
+def settle_fixes(pid, game, minutes, issues):
+    rows = read_jsonl(FIXES)
+    back = {issue.get("present_in_previous") for issue in issues}
+    for row in rows:
+        if row["status"] not in ("tested", "unverified") or row["pid"] == pid:
+            continue
+        if row["key"] in back:
+            row.update(status="came_back", settled_by=pid)
+        elif row["game"] == game and minutes >= SETTLE_MINUTES:
+            row.update(status="held", settled_by=pid)
+    write_jsonl(FIXES, rows)
+    render_fixes()
+
+
+def fixes_summary():
+    rows = read_jsonl(FIXES)
+    counts = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    lines = [f"{len(rows)} fix(es) kept so far: " + (", ".join(f"{n} {status}" for status, n in sorted(counts.items()))
+                                                     or "none") + "."]
+    lines += [f"- {row['key']} ({row['how']}) came back in {row['settled_by']}: commits "
+              f"{[c[:10] for c in row['commits']]}" for row in rows if row["status"] == "came_back"][-15:]
+    lines += [f"- {row['key']} broke a regression case in cycle {row['regressed_in']}: commits "
+              f"{[c[:10] for c in row['commits']]}" for row in rows if row["status"] == "regressed"][-15:]
+    return "\n".join(lines)
+
+
+def render_fixes():
+    rows = read_jsonl(FIXES)
+    lines = ["# Every fix kept, and what became of it", "",
+             "`tested`: a short test met its pass criterion on the fix and not on the harness before it. "
+             "`unverified`: kept without such a test. `held`: the next playthrough of that game of "
+             f"{SETTLE_MINUTES} minutes or more did not file the issue again. `came_back`: a later issue names it "
+             "as its earlier occurrence. `regressed`: its regression case stopped passing.", "", fixes_summary(), ""]
+    lines += [f"- {row['key']} (cycle {row['cycle']}, {row['game']}): {row['status']}"
+              + (f", settled by {row['settled_by']}" if row.get("settled_by") else "")
+              + f"; commits {[c[:10] for c in row['commits']]}" for row in rows]
+    write_text(FIXES_TEXT, "\n".join(lines) + "\n")
+
+
+def render_metrics():
+    rows = read_jsonl(METRICS)
+    lines = ["# Progress and cost of every cycle", "",
+             "From the server's records and the model gateway. `gain` counts new maps, story events and badges of "
+             "the cycle's playthrough; `per $` divides it by what the whole cycle cost.", "",
+             "| cycle | playthrough | minutes | steps | new maps | new events | badges | gain | cost $ | per $ | "
+             "harness lines |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for row in rows:
+        cost = row.get("cost")
+        rate = f"{row['gain'] / cost:.2f}" if cost else "-"
+        lines.append(f"| {row['cycle']} | {row['pid']} | {row['minutes']} | {row['steps']} | {row['new_maps']} | "
+                     f"{row['new_events']} | {row['badges']} | {row['gain']} | "
+                     f"{'-' if cost is None else f'{cost:.2f}'} | {rate} | {row['harness_lines']} |")
+    write_text(METRICS_TEXT, "\n".join(lines) + "\n")
+    return "\n".join(lines[4:6] + lines[6:][-10:]) if rows else "(no cycle has finished yet)"
 
 
 def cleared_games():
@@ -202,12 +378,28 @@ def signal(run, since, now=None):
     now = now or time.time()
     played = [r for r in progress_records(run) if r["kind"] not in SETUP_KINDS and r["t"] <= now]
     if not played:
-        return {"recommendation": "unclear", "text": "The server has no progress records for this run yet."}
+        return {"recommendation": "unclear", "why": "no progress records yet",
+                "text": "The server has no progress records for this run yet."}
 
     def over(seconds):
         rows = [r for r in played if r["t"] > now - seconds]
-        return (sum(r.get("new_tiles", 0) for r in rows), sorted({m for r in rows for m in r.get("new_maps", [])}),
-                sum(len(r.get("new_events", [])) for r in rows))
+        return (sum(r.get("new_tiles", 0) for r in rows), new_maps(rows),
+                sum(count(r.get("new_events")) + count(r.get("new_flags")) for r in rows))
+
+    def hard(seconds):
+        rows = [r for r in played if r["t"] > now - seconds]
+        earlier = [r for r in played if r["t"] <= now - seconds] or played[:1]
+        return (sum(count(r.get("new_maps")) + count(r.get("new_events")) + count(r.get("new_flags")) for r in rows)
+                + max(0, count(last.get("badges")) - count(earlier[-1].get("badges")))
+                + max(0, levels(last) - levels(earlier[-1])))
+
+    def new_maps(rows):
+        if DEPLOY:
+            return sum(count(r.get("new_maps")) for r in rows)
+        return sorted({m for r in rows for m in r.get("new_maps", [])})
+
+    def maps_text(maps):
+        return str(maps) if DEPLOY else str(maps or "none")
 
     window = [r for r in played if r["t"] > since]
     last = played[-1]
@@ -220,44 +412,51 @@ def signal(run, since, now=None):
     else:
         acting = (f"No steps in the last {seconds_window / 60:.0f} minutes: the game has received no action, so "
                   "the harness is waiting on a model call or is frozen. Its log says which.")
-    fresh = [r for r in played if r.get("new_tiles", 0) > 0 or r.get("new_maps")]
+    fresh = [r for r in played if r.get("new_tiles", 0) > 0 or count(r.get("new_maps"))]
     quiet_from = fresh[-1] if fresh else played[0]
     quiet_minutes = (now - quiet_from["t"]) / 60
     tiles_15, maps_15, events_15 = over(15 * 60)
     tiles_30, maps_30, events_30 = over(30 * 60)
     minutes_played = (now - played[0]["t"]) / 60
-    badges = len(last.get("badges", []))
+    badges = count(last.get("badges"))
     if minutes_played < 15:
         recommendation, why = "unclear", "fewer than 15 minutes of play to judge by"
     elif not maps_15 and not events_15 and tiles_15 < 10:
         recommendation = "stuck"
-        why = f"no new map or story event and only {tiles_15} new grid spots in the last 15 minutes"
+        why = f"no new map, story event or flag and only {tiles_15} new grid spots in the last 15 minutes"
     elif minutes_played >= 30 and not maps_30 and not events_30 and tiles_30 < 25:
         recommendation = "stuck"
-        why = f"no new map or story event and only {tiles_30} new grid spots in the last 30 minutes"
+        why = f"no new map, story event or flag and only {tiles_30} new grid spots in the last 30 minutes"
+    elif minutes_played >= HARD_MINUTES and not hard(HARD_MINUTES * 60):
+        recommendation = "stuck"
+        why = (f"no new map, story event, flag, badge or level in the last {HARD_MINUTES} minutes: the player is "
+               "covering ground without getting anywhere")
     else:
         recommendation = "progressing"
-        why = (f"{tiles_15} new grid spots, {len(maps_15)} new map(s) and {events_15} new story event(s) in the "
-               f"last 15 minutes")
+        why = (f"{tiles_15} new grid spots, {count(maps_15)} new map(s) and {events_15} new story event(s) or "
+               f"flag(s) in the last 15 minutes")
+    where = "" if DEPLOY else f"at {last.get('map')}, "
     lines = [
         f"As of {stamp(last['t'])} UTC, {max(0, now - last['t']):.0f} seconds before this was written (the server "
-        f"records every 30 seconds of play, so later events are not in it yet): at {last.get('map')}, step "
+        f"records every 30 seconds of play, so later events are not in it yet): {where}step "
         f"{last['steps']}, {badges} badge(s), {last.get('maps_reached')} maps "
         f"reached, {last.get('tiles')} grid spots stood on in all.",
         f"Steps taken: {acting}",
         f"Since the last check: {sum(r.get('new_tiles', 0) for r in window)} new grid spots, new maps: "
-        f"{sorted({m for r in window for m in r.get('new_maps', [])}) or 'none'}.",
-        f"Last 15 minutes: {tiles_15} new grid spots, new maps: {maps_15 or 'none'}.",
-        f"Last 30 minutes: {tiles_30} new grid spots, new maps: {maps_30 or 'none'}.",
+        f"{maps_text(new_maps(window))}.",
+        f"Last 15 minutes: {tiles_15} new grid spots, new maps: {maps_text(maps_15)}.",
+        f"Last 30 minutes: {tiles_30} new grid spots, new maps: {maps_text(maps_30)}.",
         f"Time since the player last stood on a new grid spot or entered a new map: {quiet_minutes:.0f} minutes "
         f"({last['steps'] - quiet_from['steps']} steps).",
-        f"Party: {', '.join(str(m.get('species')) + ' ' + str(m.get('level')) for m in last.get('party', [])) or 'none'}.",
-        f"CONTROLLER RECOMMENDATION: {recommendation.upper()} ({why}).",
     ]
+    if not DEPLOY:
+        lines.append(f"Party: {', '.join(str(m.get('species')) + ' ' + str(m.get('level')) for m in last.get('party', [])) or 'none'}.")
+    lines.append(f"CONTROLLER RECOMMENDATION: {recommendation.upper()} ({why}).")
     return {"recommendation": recommendation, "why": why, "text": "\n".join(lines), "map": last.get("map"),
             "steps": last["steps"], "steps_window": steps_window, "tiles": last.get("tiles"), "maps_reached": last.get("maps_reached"),
             "badges": badges, "new_tiles_window": sum(r.get("new_tiles", 0) for r in window),
-            "new_tiles_15": tiles_15, "new_tiles_30": tiles_30, "quiet_minutes": round(quiet_minutes, 1)}
+            "new_tiles_15": tiles_15, "new_tiles_30": tiles_30, "quiet_minutes": round(quiet_minutes, 1),
+            "hard_15": hard(15 * 60)}
 
 
 FRAME_INDEX = "frame_index.jsonl"
@@ -389,6 +588,11 @@ def digest(run, since, until, label, describe=True, text_limit=700):
              signal(run, since, until)["text"], ""]
     records = [r for r in progress_records(run) if since < r["t"] <= until]
     for r in records:
+        if DEPLOY:
+            lines.append(f"- {stamp(r['t'])} {r['kind']:8} step {r['steps']} tiles {r.get('tiles')} "
+                         f"(+{r.get('new_tiles', 0)}) new maps: {count(r.get('new_maps'))} new story events: "
+                         f"{count(r.get('new_events'))}")
+            continue
         new = f" new maps: {', '.join(r['new_maps'])}" if r.get("new_maps") else ""
         lines.append(f"- {stamp(r['t'])} {r['kind']:8} step {r['steps']} at {r.get('map')} "
                      f"tiles {r.get('tiles')} (+{r.get('new_tiles', 0)}){new}")
@@ -582,7 +786,7 @@ def validate_issues(draft, context):
 
 
 def validate_big_issues(draft, context):
-    return validate_issue_list(draft, context, "B", maximum=BIG_ISSUES_PER_CYCLE, big=True)
+    return validate_issue_list(draft, context, "B", maximum=context.get("max_big", BIG_ISSUES_PER_CYCLE), big=True)
 
 
 def validate_summary(draft, context):
@@ -630,15 +834,24 @@ def test_result(tid):
     info = read_json(os.path.join(TESTS, tid, "test.json")) or {}
     if info.get("crashed"):
         return "failed"
-    verdicts = read_jsonl(os.path.join(TESTS, tid, "checks.jsonl"))
-    last = verdicts[-1] if verdicts else {}
-    if last.get("verdict") == "fixed" or (last.get("verdict") == "stop_point_reached" and last.get("passed") == "yes"):
-        return "passed"
     if info.get("status") == "running":
         return "running"
-    if last.get("verdict") in (None, "not_yet"):
-        return "stopped"
-    return "failed"
+    server = info.get("server")
+    if server is None:
+        verdicts = read_jsonl(os.path.join(TESTS, tid, "checks.jsonl"))
+        last = verdicts[-1] if verdicts else {}
+        if last.get("verdict") == "fixed" or (last.get("verdict") == "stop_point_reached"
+                                              and last.get("passed") == "yes"):
+            return "passed"
+        return "stopped" if last.get("verdict") in (None, "not_yet") else "failed"
+    if not server["met"]:
+        return "failed"
+    if not info.get("baseline"):
+        return "passed"
+    before = read_json(os.path.join(TESTS, info["baseline"], "test.json")) or {}
+    if before.get("status") == "running":
+        return "judging"
+    return "no_difference" if (before.get("server") or {}).get("met") else "passed"
 
 
 def investigation_path(context):
@@ -729,8 +942,20 @@ def validate_fix(draft, context):
     tests = context.get("tests", [])
     results = [test_result(tid) for tid in tests]
     made = commits_between(context["start_sha"])
-    if status == "unverified" and not context.get("wrapping"):
-        errors.append("unverified is only for when this step's time is up; otherwise test the fix")
+    if DEPLOY and status == "fixed":
+        errors.append("nothing can be tested here, so a fix you keep is \"unverified\": the next stretch of play "
+                      "shows whether it works")
+    if status == "unverified" and not context.get("wrapping") and not DEPLOY \
+            and not (results and results[-1] == "no_difference"):
+        errors.append("unverified is only for when this step's time is up, or when the harness before your fix met "
+                      "the pass criterion too; otherwise test the fix")
+    if status in ("fixed", "unverified") and issue.get("present_in_previous", "no") != "no":
+        added, removed = line_change(context["start_sha"])
+        if added > removed:
+            errors.append(f"this issue came back after an earlier fix ({issue['present_in_previous']}), so its fix "
+                          f"may not make the harness longer: your commits add {added} lines of Python and remove "
+                          f"{removed}. Replace the code of the earlier fix, or the part that keeps failing, instead "
+                          "of adding a case beside it; or revert and record it as deferred")
     if status in ("fixed", "unverified"):
         if not made:
             errors.append(f"status is {status} but the harness has no new commit since this step began")
@@ -738,17 +963,28 @@ def validate_fix(draft, context):
         if not isinstance(listed, list) or not listed or any(
                 not any(full.startswith(str(sha)) for full in made) for sha in listed):
             errors.append(f"commits must list the commit(s) of this fix, from: {[c[:10] for c in made]}")
-        if status == "fixed" and results and results[-1] != "passed":
-            errors.append(f"the last short test ({tests[-1]}) did not pass, so this is not fixed: change the fix "
-                          f"and test again ({len(tests)} of {TESTS_PER_ISSUE} tests used), or revert your commits "
-                          "with git revert and record it as deferred")
+        if status == "fixed" and not results:
+            errors.append("fixed means a short test met its pass criterion on your fix and not on the harness "
+                          "before it: run one, or record the fix as deferred")
+        elif status == "fixed" and results[-1] == "judging":
+            errors.append(f"the run of the harness before your fix (the baseline of {tests[-1]}) is still going; "
+                          "hand the record in again when it has ended")
+        elif status == "fixed" and results[-1] == "no_difference":
+            errors.append(f"in {tests[-1]} the harness before your fix met the pass criterion too, so the test does "
+                          "not show that the fix did anything: test from a checkpoint and with a criterion the "
+                          "old harness fails, or record the fix as unverified with a note")
+        elif status == "fixed" and results[-1] != "passed":
+            errors.append(f"the last short test ({tests[-1]}) did not meet its pass criterion, so this is not "
+                          f"fixed: change the fix and test again ({len(tests)} of {TESTS_PER_ISSUE} tests used), or "
+                          "revert your commits with git revert and record it as deferred")
         if status == "unverified":
             need_text(errors, draft.get("note"), "note (what the fix has not been shown to do, and why you keep it)")
             if results and results[-1] == "failed":
                 errors.append(f"the last short test ({tests[-1]}) failed, so the fix is known not to work: revert "
                               "your commits with git revert and record it as deferred")
-        check = subprocess.run([PYTHON, os.path.join(HERE, "agnostic_check.py")], capture_output=True, text=True)
-        if check.returncode != 0:
+        check = None if DEPLOY else subprocess.run([PYTHON, os.path.join(HERE, "agnostic_check.py")],
+                                                   capture_output=True, text=True)
+        if check is not None and check.returncode != 0:
             errors.append("agnostic_check.py found names from the training games in the harness:\n"
                           + (check.stdout + check.stderr).strip()[-1500:])
     if status in ("deferred", "not_confirmed"):
@@ -856,3 +1092,7 @@ TEMPLATES = {
                   "expectations": [{"game": "pokemon_red | pokemon_crystal | both",
                                     "text": "one checkable thing the next playthrough should show"}]},
 }
+if DEPLOY:
+    TEMPLATES["fix"]["status"] = "unverified | deferred | not_confirmed"
+    TEMPLATES["iteration"]["expectations"][0]["game"] = "the game's id, as in the prompt"
+    TEMPLATES["summary"]["summary"] = "one account of this whole stretch of play"

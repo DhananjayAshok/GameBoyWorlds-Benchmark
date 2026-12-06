@@ -46,14 +46,26 @@ issue. Commit first, then:
 
 ```bash
 /opt/harness/bin/python /opt/train/short_test.py start --from <run>:<id> \
-    --test "<the one thing that shows the fix works>" --stop "<the point at which the test is over>"
+    --test "<the one thing that shows the fix works>" --stop "<the point at which the test is over>" \
+    --metric new_maps|new_events|new_flags|new_tiles|badges|steps|levels --at_least <n>
 /opt/harness/bin/python /opt/train/short_test.py wait      # returns after a minute, with what happened
 /opt/harness/bin/python /opt/train/short_test.py verdict --verdict not_yet|fixed|failed|stop_point_reached \
     --evidence "<what you saw>" [--passed yes|no]
 ```
 
+**The server judges the test, not you.** `--metric` and `--at_least` are the pass criterion, stated before the
+test runs: what the server's records of the game must count, from where the run starts, for the fix to have
+worked (`--metric reach_map --map <id>` passes when the player reaches that map). Choose the count the failure
+kept at zero: a player that could not leave a room gains no `new_maps`; one frozen on a screen takes no `steps`.
+The controller runs the harness as it was before your fix from the same checkpoint at the same time. The test
+passes only when your fix meets the criterion and the old harness does not; if the old harness meets it too, the
+test showed nothing, so pick the checkpoint and the count where the old harness fails. The controller ends the
+test as soon as the criterion is met.
+
 After each `wait`, record a verdict: `not_yet` keeps the test running and you `wait` again; `fixed`, `failed` or
-`stop_point_reached` (with `--passed`) ends it. Choose a checkpoint shortly before the place the issue shows up.
+`stop_point_reached` (with `--passed`) ends it early, and ending it before the criterion is met fails it. Choose a
+checkpoint shortly before the place the issue shows up. A fix that passed its test joins the regression cases:
+the controller runs a sample of them on the harness after every cycle, and reports the ones that stop passing.
 The most recent checkpoints of this playthrough (earlier ones are in [[DIR]]/harness/checkpoints.jsonl):
 
 [[CHECKPOINTS]]

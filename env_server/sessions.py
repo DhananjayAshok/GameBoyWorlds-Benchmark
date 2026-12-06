@@ -49,7 +49,8 @@ class Session:
                  checkpoint_dir: Optional[str] = None, checkpoint_every: int = 0,
                  saved: Optional[dict] = None, obs_dir: Optional[str] = None,
                  saves_dir: Optional[str] = None, progress_dir: Optional[str] = None,
-                 run: Optional[str] = None, stop_after_no_progress: Optional[int] = None) -> None:
+                 run: Optional[str] = None, stop_after_no_progress: Optional[int] = None,
+                 progress_public_dir: Optional[str] = None) -> None:
         self._parameters = parameters
         self.stop_after_no_progress = stop_after_no_progress
         self.stalled: Optional[dict] = None
@@ -104,7 +105,7 @@ class Session:
             log_info(f"session {self.id} video: {self.env._emulator.session_path}", parameters=parameters)
         memory = getattr(self.env._emulator.state_parser, "memory", None)
         self.progress = Progress(directory=progress_dir, session=self.id, game=self.game, run=run,
-                                 memory=memory, parameters=parameters) \
+                                 memory=memory, parameters=parameters, public_directory=progress_public_dir) \
             if progress_dir and memory is not None else None
         if stop_after_no_progress and self.progress is None:
             raise ValueError("--stop_after_no_progress needs progress from game memory: a progress_dir and a game "
@@ -440,10 +441,12 @@ class Sessions:
                  session_name: Optional[str] = None, checkpoint_dir: Optional[str] = None,
                  checkpoint_every: int = 500, obs_dir: Optional[str] = None,
                  saves_dir: Optional[str] = None, progress_dir: Optional[str] = None,
-                 stop_after_no_progress: Optional[int] = None) -> None:
+                 stop_after_no_progress: Optional[int] = None,
+                 progress_public_dir: Optional[str] = None) -> None:
         self._parameters = parameters
         self.policy = policy
         self.progress_dir = progress_dir
+        self.progress_public_dir = progress_public_dir
         self.stop_after_no_progress = stop_after_no_progress
         if checkpoint_dir and policy.kind != "playthrough":
             raise ValueError(f"a {policy.kind} server does not checkpoint; only playthrough does")
@@ -470,7 +473,8 @@ class Sessions:
                        checkpoint_dir=self.checkpoint_dir, checkpoint_every=self.checkpoint_every,
                        saved=saved, obs_dir=self.obs_dir, saves_dir=self.saves_dir,
                        progress_dir=self.progress_dir, run=run,
-                       stop_after_no_progress=self.stop_after_no_progress)
+                       stop_after_no_progress=self.stop_after_no_progress,
+                       progress_public_dir=self.progress_public_dir)
 
     def listed(self) -> list:
         tasks = splits.listed(splits_wanted=self.policy.splits_listed, parameters=self._parameters)
@@ -482,7 +486,11 @@ class Sessions:
     def free_play(self) -> dict:
         if not self.policy.free_play:
             return {}
-        return splits.free_play_states(parameters=self._parameters)
+        states = splits.free_play_states(parameters=self._parameters)
+        if not self.policy.train_games_only:
+            return states
+        allowed = set(splits.train_sandbox_games(parameters=self._parameters))
+        return {game: names for game, names in states.items() if game in allowed}
 
     def open(self, *, task_id: Optional[str] = None, game: Optional[str] = None,
              init_state: Optional[str] = None, want_state: bool = False,
@@ -497,7 +505,7 @@ class Sessions:
         else:
             if not self.policy.free_play:
                 raise SessionError("free play is not available on this server", 403)
-            allowed = splits.free_play_states(parameters=self._parameters)
+            allowed = self.free_play()
             if game not in allowed or init_state not in allowed[game]:
                 raise SessionError("no such start point", 404)
         self.reap()

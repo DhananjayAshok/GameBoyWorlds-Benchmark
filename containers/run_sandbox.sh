@@ -54,6 +54,7 @@ HARNESS_REPO=harnesses/strategist
 PUSH_URL=""
 PUSH_PREFIX=""
 STOP_AFTER_NO_PROGRESS=""
+DEPLOY_AGENT=false
 PROVIDER=openrouter
 
 usage() {
@@ -65,6 +66,8 @@ usage() {
     echo "         --harness_repo <dir>  --push_url <git url>  --push_prefix <branch prefix>   (train)"
     echo "         --stop_after_no_progress <steps>   (test, playthrough: end the episode when game memory shows"
     echo "                                             no new map, event or flag for this many steps)"
+    echo "         --deploy_agent   (playthrough: an agent develops the harness on this one game while it is played;"
+    echo "                           see containers/run_deploy_agent.sh)"
     echo "         --provider openrouter|google"
     exit 1
 }
@@ -88,6 +91,7 @@ while [[ $# -gt 0 ]]; do
         --push_url) PUSH_URL="$2"; shift 2 ;;
         --push_prefix) PUSH_PREFIX="$2"; shift 2 ;;
         --stop_after_no_progress) STOP_AFTER_NO_PROGRESS="$2"; shift 2 ;;
+        --deploy_agent) DEPLOY_AGENT=true; shift ;;
         --provider) PROVIDER="$2"; shift 2 ;;
         --) shift; break ;;
         *) usage ;;
@@ -109,7 +113,15 @@ OPENS_OWN=false
 [[ "$KIND" != train || "$HARNESS" == false ]] || die "--kind train always copies the harness; drop --harness"
 [[ -z "$STOP_AFTER_NO_PROGRESS" || "$KIND" == test || "$KIND" == playthrough ]] \
     || die "--stop_after_no_progress is for evaluation runs (--kind test or playthrough) only"
-[[ "$KIND" != train || -d "$HARNESS_REPO/.git" ]] \
+[[ "$DEPLOY_AGENT" == false || "$KIND" == playthrough ]] || die "--deploy_agent is for --kind playthrough only"
+[[ "$DEPLOY_AGENT" == false || "$HARNESS" == false ]] \
+    || die "--deploy_agent brings its own harness repository; drop --harness"
+[[ "$DEPLOY_AGENT" == false || -z "$STOP_AFTER_NO_PROGRESS" ]] \
+    || die "--deploy_agent ends the run itself; drop --stop_after_no_progress (fixing pauses the game, which the server would read as a stall)"
+NEEDS_HARNESS_REPO=false
+[[ "$KIND" == train ]] && NEEDS_HARNESS_REPO=true
+[[ "$DEPLOY_AGENT" == true && ! -d "${WORKSPACE:-$STATE_DIR/work}/harness/.git" ]] && NEEDS_HARNESS_REPO=true
+[[ "$NEEDS_HARNESS_REPO" == false || -d "$HARNESS_REPO/.git" ]] \
     || die "no harness repository at $HARNESS_REPO; make it with containers/harness_repo.sh sync"
 [[ -z "$PUSH_URL" || -n "$PUSH_PREFIX" ]] || die "--push_url needs --push_prefix"
 [[ -f "$SIF" ]] || die "no image at $SIF; build it first (see containers/sandbox.def)"
@@ -164,10 +176,12 @@ server_args=(serve --kind "$KIND" --unix_socket "$NET/envserver.sock" --token_fi
 [[ -n "$MAX_STEPS" ]] && server_args+=(--max_steps "$MAX_STEPS")
 [[ -n "$RECORD_DIR" ]] && server_args+=(--record_dir "$RECORD_DIR")
 [[ "$KIND" == playthrough ]] && server_args+=(--checkpoint_dir "$STATE_DIR/checkpoint" --checkpoint_every "$CHECKPOINT_EVERY")
-[[ "$KIND" == train ]] && server_args+=(--saves_dir "$STATE_DIR/saves" --max_sessions 1
+[[ "$KIND" == train ]] && server_args+=(--saves_dir "$STATE_DIR/saves" --max_sessions "${TRAIN_MAX_SESSIONS:-4}"
                                          --progress_dir "$OBS_DIR/progress")
 [[ -n "$STOP_AFTER_NO_PROGRESS" ]] && server_args+=(--progress_dir "$OBS_DIR/progress"
                                                     --stop_after_no_progress "$STOP_AFTER_NO_PROGRESS")
+[[ "$DEPLOY_AGENT" == true ]] && server_args+=(--progress_dir "$STATE_DIR/progress"
+                                               --progress_public_dir "$OBS_DIR/progress")
 "$PYTHON" run_env_server.py "${server_args[@]}" > "$LOG_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 gateway_args=(--socket "$NET/model.sock" --allow "$MODEL" --log "$LOG_DIR/gateway.jsonl" --provider "$PROVIDER")
@@ -204,6 +218,17 @@ if [[ "$KIND" == train ]]; then
     setsid bash containers/train_watch.sh loop "$STATE_DIR" "$PUSH_URL" "$PUSH_PREFIX" 9>&- &
     WATCH_PID=$!
 fi
+if [[ "$DEPLOY_AGENT" == true ]]; then
+    touch "$WORKSPACE/AGENTS.md"
+    mkdir -p "$WORKSPACE/agent_logs" "$OBS_DIR/progress"
+    [[ -d "$HARNESS_DIR/.git" ]] \
+        || bash containers/harness_repo.sh prepare "$HARNESS_REPO" "$HARNESS_DIR" "deploy/$(basename "$STATE_DIR")" \
+            "$WORKSPACE/agent_logs/next_prompt_note.md"
+    export APPTAINERENV_TRAIN_GAMES="$("$PYTHON" -c 'import sys; from env_server import splits; print(splits.game_of(task_id=sys.argv[1]))' "$TASK_ID")"
+    export APPTAINERENV_TRAIN_MODE=deploy
+    setsid bash containers/train_watch.sh loop "$STATE_DIR" "$PUSH_URL" "$PUSH_PREFIX" 9>&- &
+    WATCH_PID=$!
+fi
 cat > "$AGENT_HOME/.prime/agent/models.json" <<JSON
 { "providers": { "gateway": {
     "baseUrl": "http://127.0.0.1:$MODEL_GATEWAY_PORT/v1", "apiKey": "none", "api": "openai-completions",
@@ -232,6 +257,10 @@ binds=(--bind "$WORKSPACE":/work --bind "$NET":/sandboxnet --bind "$OBS_DIR":/wo
 if [[ "$KIND" == train ]]; then
     binds+=(--bind "$PWD/containers/train_agent":/opt/train:ro
             --bind "$PWD/containers/train_agent/AGENTS.md":/work/AGENTS.md:ro)
+fi
+if [[ "$DEPLOY_AGENT" == true ]]; then
+    binds+=(--bind "$PWD/containers/train_agent":/opt/train:ro
+            --bind "$PWD/containers/train_agent/AGENTS_deploy.md":/work/AGENTS.md:ro)
 fi
 
 limit=()

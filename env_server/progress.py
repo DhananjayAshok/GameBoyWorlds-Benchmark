@@ -12,6 +12,10 @@ PERIODIC_SECONDS = 30
 CLEARS_FILE = "clears.jsonl"
 SUMMARY_FILE = "summary.json"
 RATE_WINDOW_STEPS = 2000
+PUBLIC_KEYS = ("t", "session", "run", "game", "kind", "steps", "maps_reached", "tiles", "new_tiles",
+               "steps_since_new_tile", "seconds_since_new_tile", "events", "subgoals_completed", "subgoals_total",
+               "success")
+PUBLIC_COUNTS = ("badges", "new_maps", "new_events", "new_flags")
 _summary_lock = threading.Lock()
 
 
@@ -35,8 +39,9 @@ def map_key(location: dict) -> Optional[str]:
 
 class Progress:
     def __init__(self, *, directory: str, session: str, game: str, run: Optional[str],
-                 memory, parameters: dict) -> None:
+                 memory, parameters: dict, public_directory: Optional[str] = None) -> None:
         self.directory = directory
+        self.public_directory = public_directory
         self.session = session
         self.game = game
         self.run = run
@@ -60,6 +65,8 @@ class Progress:
         self._progress_steps: Optional[int] = None
         self._progress_seen: Optional[tuple] = None
         os.makedirs(directory, exist_ok=True)
+        if public_directory:
+            os.makedirs(public_directory, exist_ok=True)
 
     def _events(self) -> list:
         return _call(self.memory.events_raised, [])
@@ -176,6 +183,12 @@ class Progress:
         if kind == "cleared":
             self._append(CLEARS_FILE, record)
         self._summarize(record)
+        if self.public_directory:
+            public = {key: record[key] for key in PUBLIC_KEYS}
+            public.update({key: len(record[key]) for key in PUBLIC_COUNTS})
+            self._append(f"{self.session}.jsonl", public, directory=self.public_directory)
+            if kind == "cleared":
+                self._append(CLEARS_FILE, public, directory=self.public_directory)
         return record
 
     def _rate(self, *, steps: int) -> Optional[float]:
@@ -205,9 +218,9 @@ class Progress:
             except OSError as exc:
                 log_warn(f"writing progress summary: {exc}", parameters=self._parameters)
 
-    def _append(self, name: str, record: dict) -> None:
+    def _append(self, name: str, record: dict, directory: Optional[str] = None) -> None:
         try:
-            with open(os.path.join(self.directory, name), "a") as f:
+            with open(os.path.join(directory or self.directory, name), "a") as f:
                 f.write(json.dumps(record) + "\n")
         except OSError as exc:
             log_warn(f"writing progress for session {self.session}: {exc}", parameters=self._parameters)

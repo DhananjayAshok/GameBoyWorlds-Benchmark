@@ -4,3 +4,8 @@ names the commits and short tests of that attempt; read those commits with `git 
 Do not repeat that fix or a variation of it. Your investigation needs a section
 `## Why the earlier fix did not work`, and your new fix must follow from it.
 
+**A fix for an issue that came back may not make the harness longer.** The earlier fix added code and the issue
+is still here, so that code did not do its job: replace it, or the part that keeps failing, rather than adding a
+case beside it. The fix record is only accepted when your commits remove at least as many lines of Python as they
+add.
+

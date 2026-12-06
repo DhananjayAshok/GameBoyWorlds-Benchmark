@@ -15,6 +15,24 @@ The small issues of this playthrough have been worked through one at a time. Now
 
 [[HISTORY]]
 
+- What became of every fix kept so far (/work/cycle/fixes.md has each one). A fix that came back or broke a
+  regression case was a patch on a symptom:
+
+[[LEDGER]]
+
+- The battery: the current harness run from a cold start with empty memory, from the beginning of each game and
+  from places it has never started in, scored by the server. Everything else you see comes from playthroughs that
+  resumed where the last one stopped, so this is the only record of how the harness does on a game it has no
+  memory of, which is what it will be judged on. A cold start that got worse, or a scene where the player did not
+  move, is a larger issue:
+
+[[BATTERY]]
+
+- What each cycle gained and cost (/work/cycle/metrics.md). Cycles that cost more and gain less, while the harness
+  grows, mean the fixes are not reaching what holds the player back:
+
+[[METRICS]]
+
 Start from that history. Look for a part of the harness that keeps coming back: an issue fixed and then filed
 again in a later playthrough, or issues in different playthroughs that land in the same part of the design. A
 part that comes back after a fix was patched at its symptoms, and one more patch of this playthrough's symptom

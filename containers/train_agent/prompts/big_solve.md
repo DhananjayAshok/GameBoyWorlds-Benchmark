@@ -22,13 +22,21 @@ harness was at commit [[START]] when this step began.
 
 ```bash
 /opt/harness/bin/python /opt/train/short_test.py start --from <run>:<id> \
-    --test "<the one thing that shows the change works>" --stop "<the point at which the test is over>"
+    --test "<the one thing that shows the change works>" --stop "<the point at which the test is over>" \
+    --metric new_maps|new_events|new_flags|new_tiles|badges|steps|levels --at_least <n>
 /opt/harness/bin/python /opt/train/short_test.py wait
 /opt/harness/bin/python /opt/train/short_test.py verdict --verdict not_yet|fixed|failed|stop_point_reached \
     --evidence "<what you saw>" [--passed yes|no]
 ```
 
-After each `wait`, record a verdict; `not_yet` keeps it running. The most recent checkpoints of this playthrough
+The server judges the test, not you: `--metric` and `--at_least` are the pass criterion, stated before the test
+runs (`--metric reach_map --map <id>` passes when the player reaches that map). The controller runs the harness as
+it was before your change from the same checkpoint at the same time, and the test passes only when your change
+meets the criterion and the old harness does not. A change that passed joins the regression cases the controller
+runs after every cycle.
+
+After each `wait`, record a verdict; `not_yet` keeps it running, and ending the test before the criterion is met
+fails it. The most recent checkpoints of this playthrough
 (earlier ones are in [[DIR]]/harness/checkpoints.jsonl):
 
 [[CHECKPOINTS]]

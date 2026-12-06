@@ -23,6 +23,17 @@ Issues the records did not confirm, so nothing was changed for them (what the re
 
 [[UNCONFIRMED]]
 
+The regression cases the controller ran on the harness as it now stands are in [[REGRESSIONS]]. A case that
+FAILED passed when its fix was made: say in the summary which of this cycle's commits most likely broke it.
+
+What became of every fix kept so far:
+
+[[LEDGER]]
+
+What each cycle gained and cost:
+
+[[METRICS]]
+
 Write /work/cycle/drafts/iteration.json (`/opt/harness/bin/python /opt/train/record.py iteration --template`
 prints the shape):
 

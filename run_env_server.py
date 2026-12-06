@@ -62,8 +62,12 @@ def check():
 @click.option("--stop_after_no_progress", default=None, type=int,
               help="End a session's episode after this many steps with no new map, event or flag in game "
                    "memory. Needs --progress_dir.")
+@click.option("--progress_public_dir", default=None,
+              help="Also log each progress record here as counts only (no map, event or party names): what a "
+                   "deployment sandbox may read. Needs --progress_dir.")
 def serve(kind, host, port, unix_socket, token_file, max_sessions, idle_seconds, max_steps, record_dir,
-          checkpoint_dir, checkpoint_every, obs_dir, saves_dir, progress_dir, stop_after_no_progress):
+          checkpoint_dir, checkpoint_every, obs_dir, saves_dir, progress_dir, stop_after_no_progress,
+          progress_public_dir):
     """Serve one policy on host:port or on a Unix socket."""
     from env_server.policy import Policy
     from env_server.server import serve as serve_forever
@@ -76,12 +80,15 @@ def serve(kind, host, port, unix_socket, token_file, max_sessions, idle_seconds,
         raise click.ClickException("--saves_dir is required for --kind train and only for it")
     if stop_after_no_progress and not progress_dir:
         raise click.ClickException("--stop_after_no_progress needs --progress_dir")
+    if progress_public_dir and not progress_dir:
+        raise click.ClickException("--progress_public_dir needs --progress_dir")
     parameters = load_parameters()
     sessions = Sessions(policy=Policy.of(kind=kind), max_sessions=max_sessions, idle_seconds=idle_seconds,
                         record_dir=record_dir, max_steps=max_steps, parameters=parameters,
                         checkpoint_dir=checkpoint_dir, checkpoint_every=checkpoint_every,
                         obs_dir=obs_dir, saves_dir=saves_dir, progress_dir=progress_dir,
-                        stop_after_no_progress=stop_after_no_progress)
+                        stop_after_no_progress=stop_after_no_progress,
+                        progress_public_dir=progress_public_dir)
     serve_forever(sessions=sessions, host=host, port=port, token=_read_token(token_file),
                   parameters=parameters, unix_socket=unix_socket)
 

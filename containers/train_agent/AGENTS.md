@@ -47,17 +47,35 @@ The work goes round a fixed cycle, run by a controller. Each step starts you in 
 step's prompt, so nothing carries over in your head: what you know is what is in the files. A step ends when the
 record it asks for is accepted by `/opt/train/record.py`.
 
+0. **Battery.** Before the first cycle and every few cycles after it, the controller runs the current harness with
+   empty memory, from the beginning of each game and from places it has never started in, and scores it from the
+   server's records (`/work/battery/battery.md`). The harness is judged on games it has no memory of, so this is
+   the measure that counts.
 1. **Start.** You choose where the next long playthrough begins; the controller starts it. The games alternate.
 2. **Long playthrough.** It runs for up to 3 hours. Every 5 minutes a check summarises the last 5 minutes, names
-   the issues it shows, and judges whether the player is stuck. A `stuck` verdict ends the playthrough. When it
+   the issues it shows, and judges whether the player is stuck. The controller decides whether the playthrough is
+   stuck from the server's counts; the check's verdict can hold it open for one more check, or end it early when
+   the counts show no new map, story event, flag, badge or level. A `stuck` decision ends the playthrough. When it
    ends, the controller reviews the whole playthrough from the screen (`screen_review.md`), given only the tasks
    and subgoals the harness set.
 3. **Conclusion.** You decide which checkpoints to keep (at most 10%), write the issues table, ranked, and write
    one summary of the playthrough.
-4. **Deep dive.** The top 5 issues, one at a time: confirm the failure in the records first, then investigate, fix
+4. **Deep dive.** The top issues, one at a time: confirm the failure in the records first, then investigate, fix
    in code, commit, and test with short tests. An issue the records do not show is closed with nothing changed.
-5. **Larger issues.** You step back, name up to 3 larger problems in how the player behaves, and work on each.
-6. **Iteration summary.** What changed, and what the next playthroughs should show because of it.
+   How many are worked on follows from how much the playthrough showed: one for a crash, and one more for every
+   20 minutes of play, up to 5.
+5. **Larger issues.** You step back, name the larger problems in how the player behaves, and work on each: one
+   for every hour the playthrough ran, up to 3, and none after a playthrough of under an hour.
+6. **Regression cases.** The controller runs a sample of the short tests that earlier fixes passed, on the
+   harness as it now stands, and reports the ones that stop passing.
+7. **Iteration summary.** What changed, and what the next playthroughs should show because of it.
+
+**The server judges, not you.** A short test passes when the server's records meet a criterion you state before
+it runs, and the harness from before your fix, run from the same checkpoint, does not. Every fix you keep is
+followed afterwards (`/work/cycle/fixes.md`): `held` when the next playthrough of that game does not show the
+issue again, `came_back` when a later issue names it, `regressed` when its test stops passing. A fix for an issue
+that came back may not make the harness longer: it must replace what did not work. What each cycle gained in the
+game and what it cost is in `/work/cycle/metrics.md`.
 
 **You do not start, stop or continue playthroughs yourself.** The controller starts every long playthrough, and
 short tests are started with `/opt/train/short_test.py` during an issue step. Running `run_playthrough.py`

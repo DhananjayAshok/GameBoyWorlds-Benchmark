@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler
 from env_server.unix_http import unix_listener
 
 PATH = "/v1/chat/completions"
+SPEND_PATH = "/v1/spend"
 # Request fields that reach past the allowlisted model: web search, and fallback routing to other models.
 STRIPPED = ("plugins", "web_search_options", "models", "route")
 UPSTREAM_TIMEOUT = 600
@@ -243,6 +244,15 @@ def _handler(*, allow: set, key: str, log, lock: threading.Lock, ledger=None, pr
             self.wfile.write(body)
 
         def do_GET(self):
+            if self.path.split("?")[0] == SPEND_PATH and ledger is not None:
+                with ledger.lock:
+                    body = json.dumps({**ledger.totals, "max_cost": ledger.max_cost}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self._refuse(404, "only POST /v1/chat/completions is served", path=self.path[:200])
 
         def do_POST(self):

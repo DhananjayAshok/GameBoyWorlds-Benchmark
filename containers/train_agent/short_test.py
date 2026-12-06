@@ -34,14 +34,17 @@ def current():
 
 
 def start(args):
+    criterion = {"metric": args.metric, "at_least": args.at_least, "map": args.map}
     reply = ask("start_test", start=args.start_from, game=args.game, test=args.test, stop=args.stop,
-                minutes=args.minutes)
+                minutes=args.minutes, criterion=criterion)
     if not reply.get("ok"):
         sys.exit(f"NOT STARTED: {reply.get('error')}")
     print(f"Started short test {reply['tid']} on harness commit {reply['commit'][:10]}, for at most "
-          f"{reply['minutes']} minutes. Now run `short_test.py wait`: it returns after a minute with what "
-          "happened, and you then record a verdict with `short_test.py verdict`. Repeat until you can say "
-          "fixed, failed or stop_point_reached.")
+          f"{reply['minutes']} minutes. It passes when the server's records show: {reply['criterion']}. "
+          f"{reply['baseline']} The controller ends the test as soon as the criterion is met. Now run "
+          "`short_test.py wait`: it returns after a minute with what happened, and you then record a verdict with "
+          "`short_test.py verdict`. Your verdict can end the test early, but only the server's records make it "
+          "pass.")
 
 
 def wait(args):
@@ -71,6 +74,16 @@ def wait(args):
     print(f"The stopping point: {info['stop']}")
     print()
     print(lib.digest(tid, since, now, f"minute_{len(waits) + 1}"))
+    if info.get("criterion"):
+        judged = lib.judge(tid, info["criterion"])
+        print(f"PASS CRITERION ({lib.criterion_text(info['criterion'])}): "
+              f"{'MET' if judged['met'] else 'not met yet'}; measured so far: {judged['measured']}")
+        before = lib.read_json(os.path.join(lib.TESTS, str(info.get("baseline")), "test.json"))
+        if before:
+            judged = lib.judge(info["baseline"], info["criterion"])
+            print(f"The harness before your fix, from the same start ({info['baseline']}, {before.get('status')}): "
+                  f"{'MET' if judged['met'] else 'not met'}; measured: {judged['measured']}")
+        print()
     if info.get("crashed"):
         print(f"THE TEST HAS ENDED: {info.get('end_reason')}. A crash is a failed test, whatever happened before "
               "it: record the verdict `failed`, find the cause in the log, and fix it.")
@@ -120,6 +133,12 @@ def main():
     s.add_argument("--test", required=True, help="the one thing that shows the fix works")
     s.add_argument("--stop", required=True, help="the point at which the test is over")
     s.add_argument("--minutes", type=float, default=lib.SHORT_TEST_MINUTES)
+    s.add_argument("--metric", required=True, choices=lib.COUNTED + (lib.REACH,),
+                   help="what the server must measure for the test to pass, counted from where the run starts: "
+                        "new grid spots, maps, story events or flags, badges, accepted steps, party levels gained, "
+                        f"or {lib.REACH} with --map")
+    s.add_argument("--at_least", type=int, default=None, help="how much of --metric passes the test")
+    s.add_argument("--map", default=None, help=f"with --metric {lib.REACH}: the map id, as the digest prints it")
     s.set_defaults(run=start)
     w = commands.add_parser("wait", help="wait a minute, then print what happened in it")
     w.set_defaults(run=wait)

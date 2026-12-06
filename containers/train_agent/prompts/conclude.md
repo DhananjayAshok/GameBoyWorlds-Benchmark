@@ -46,7 +46,8 @@ into one issue. For each:
   screen cannot show), then says what the screen review shows about this issue. An issue the screen review
   contradicts needs strong evidence from the frames to stay.
 - `rank`: 1 for the issue to address first, by likely gain and solvability together. Only the top [[TOP]] are
-  addressed in this cycle, so rank with care.
+  addressed in this cycle, so rank with care: the number follows from how much this playthrough showed
+  ([[MINUTES]] minutes of play; a crash is one issue, and every 20 minutes of play add one, up to 5).
 
 **3. The summary** (/work/cycle/drafts/summary.json, then `record.py summary`).
 `summary`: one account of everything about this playthrough: where it started, how far it got, what went well,

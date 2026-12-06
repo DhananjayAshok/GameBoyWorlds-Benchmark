@@ -99,17 +99,49 @@ def stop_process(process):
             continue
 
 
-def launch(name, game, start, directory):
+def launch(name, game, start, directory, cwd=None, scene=None):
     os.makedirs(RUN_LOGS, exist_ok=True)
     command = [lib.PYTHON, "run_playthrough.py", "--remote", "--game", game, "--name", name, "--model", MODEL,
                "--vlm_kind", "gateway", "--max_episodes", "100000", "--record_dir", os.path.join(directory, "harness")]
     if start and start != lib.BEGINNING:
         command += ["--start_checkpoint", start]
+    if scene:
+        command += ["--scene", scene]
     out = open(os.path.join(RUN_LOGS, f"{name}.log"), "ab")
-    process = subprocess.Popen(command, cwd=lib.HARNESS, env=dict(os.environ, ENV_SERVER_TOKEN=TOKEN), stdout=out,
-                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    process = subprocess.Popen(command, cwd=cwd or lib.HARNESS, env=dict(os.environ, ENV_SERVER_TOKEN=TOKEN),
+                               stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     out.close()
     return process, " ".join(command)
+
+
+def spent():
+    try:
+        with urllib.request.urlopen(os.environ["MODEL_GATEWAY_URL"].rstrip("/") + "/spend", timeout=30) as reply:
+            return float(json.loads(reply.read())["spent"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+BASELINE_TREE = os.path.join(lib.CYCLE, "baseline")
+UNTRACKED = ("agent_workspace/envclient.py", "configs/private_vars.yaml", "configs/project_vars.yaml")
+
+
+def drop_baseline_tree():
+    if os.path.isdir(BASELINE_TREE):
+        lib.git("worktree", "remove", "--force", BASELINE_TREE, check=False)
+    lib.git("worktree", "prune", check=False)
+
+
+def baseline_tree(sha):
+    drop_baseline_tree()
+    lib.git("worktree", "add", "--detach", "-f", BASELINE_TREE, sha)
+    for path in UNTRACKED:
+        source = os.path.join(lib.HARNESS, path)
+        if os.path.exists(source):
+            os.makedirs(os.path.dirname(os.path.join(BASELINE_TREE, path)), exist_ok=True)
+            with open(source, "rb") as f, open(os.path.join(BASELINE_TREE, path), "wb") as g:
+                g.write(f.read())
+    return BASELINE_TREE
 
 
 def commit_leftovers(why):
@@ -145,16 +177,21 @@ def bullet(rows):
 class Controller:
     def __init__(self):
         for directory in (lib.CYCLE, lib.DRAFTS, lib.STAGED, lib.REQUESTS, lib.REPLIES, lib.PLAYS, lib.TESTS,
-                          lib.ITERATIONS, AGENT_LOGS, RUN_LOGS):
+                          lib.ITERATIONS, lib.BATTERY, AGENT_LOGS, RUN_LOGS):
             os.makedirs(directory, exist_ok=True)
-        self.state = lib.read_json(lib.STATE) or {"cycle": 1, "phase": "start", "pid": None, "calls": 0}
+        self.state = lib.read_json(lib.STATE) or {"cycle": 1, "phase": self.first_phase(), "pid": None, "calls": 0}
         self.context = {}
         self.play = None
         self.test = None
+        self.before = None
+        self.judged_at = 0
         self.test_stop = False
         self.test_ended_at = None
         self.quick = 0
         self.warning = None
+
+    def first_phase(self):
+        return "battery" if lib.BATTERY_EVERY > 0 else "start"
 
     def save(self):
         lib.write_json(lib.STATE, self.state)
@@ -332,10 +369,24 @@ class Controller:
                 continue
             reply = self.start_test(request) if request.get("kind") == "start_test" else self.stop_test()
             lib.write_json(os.path.join(lib.REPLIES, f"{request['id']}.json"), reply)
+        judge_now = time.time() - self.judged_at >= 10
+        if judge_now:
+            self.judged_at = time.time()
+        if self.before is not None:
+            info = self.before["info"]
+            if self.before["process"].poll() is not None:
+                error = lib.crash(os.path.join(RUN_LOGS, f"{info['tid']}.log"))
+                self.end_before(f"the harness crashed ({error})" if error else "the run ended by itself", error)
+            elif time.time() - info["started"] >= info["minutes"] * 60:
+                self.end_before(f"the {info['minutes']}-minute limit")
+            elif judge_now and lib.judge(info["tid"], info["criterion"])["met"]:
+                self.end_before("the pass criterion was met")
         if self.test is not None:
             info = self.test["info"]
             if self.test_stop:
                 self.end_test("a verdict ended it")
+            elif judge_now and lib.judge(info["tid"], info["criterion"])["met"]:
+                self.end_test("the pass criterion was met")
             elif self.test["process"].poll() is not None:
                 error = lib.crash(os.path.join(RUN_LOGS, f"{info['tid']}.log"))
                 if error:
@@ -374,6 +425,10 @@ class Controller:
             return {"ok": False, "error": "--minutes must be a number"}
         if not 0 < minutes <= lib.SHORT_TEST_MINUTES:
             return {"ok": False, "error": f"a short test runs at most {lib.SHORT_TEST_MINUTES} minutes"}
+        criterion = {key: value for key, value in (request.get("criterion") or {}).items() if value is not None}
+        problem = lib.criterion_error(criterion)
+        if problem:
+            return {"ok": False, "error": problem}
         start = request.get("start")
         if start == lib.BEGINNING:
             game = request.get("game")
@@ -391,7 +446,8 @@ class Controller:
         os.makedirs(directory)
         info = {"tid": tid, "cycle": self.state["cycle"], "pid": self.pid, "issue": issue["id"], "game": game,
                 "from": start, "test": request["test"], "stop": request["stop"], "minutes": minutes,
-                "started": time.time(), "commit": lib.head(), "status": "running"}
+                "criterion": criterion, "started": time.time(), "commit": lib.head(), "status": "running"}
+        info["baseline"], said = self.start_before(info)
         lib.write_json(os.path.join(directory, "test.json"), info)
         process, info["command"] = launch(tid, game, start, directory)
         lib.write_json(os.path.join(directory, "test.json"), info)
@@ -399,14 +455,47 @@ class Controller:
         self.test_stop = False
         tests.append(tid)
         lib.write_json(lib.CONTEXT, self.context)
-        log(f"short test {tid} started from {start} for issue {issue['id']}")
-        return {"ok": True, "tid": tid, "commit": info["commit"], "minutes": minutes}
+        log(f"short test {tid} started from {start} for issue {issue['id']}: passes on "
+            f"{lib.criterion_text(criterion)}; baseline {info['baseline']}")
+        return {"ok": True, "tid": tid, "commit": info["commit"], "minutes": minutes,
+                "criterion": lib.criterion_text(criterion), "baseline": said}
+
+    def start_before(self, info):
+        key = json.dumps([info["game"], info["from"], info["criterion"], info["minutes"]], sort_keys=True)
+        known = self.context.setdefault("baselines", {})
+        if key in known:
+            return known[key], (f"The harness as it was before your fix was already run from this start with this "
+                                f"criterion ({known[key]}); the test passes only if that run did not meet it.")
+        if self.before is not None:
+            self.end_before("another baseline was needed")
+        tid = f"{info['tid']}_before"
+        directory = os.path.join(lib.TESTS, tid)
+        os.makedirs(directory)
+        sha = self.context["start_sha"]
+        before = {"tid": tid, "kind": "baseline", "cycle": info["cycle"], "pid": info["pid"], "issue": info["issue"],
+                  "game": info["game"], "from": info["from"], "minutes": info["minutes"],
+                  "criterion": info["criterion"], "started": time.time(), "commit": sha, "status": "running"}
+        process, before["command"] = launch(tid, info["game"], info["from"], directory, cwd=baseline_tree(sha))
+        lib.write_json(os.path.join(directory, "test.json"), before)
+        self.before = {"info": before, "process": process, "directory": directory}
+        known[key] = tid
+        return tid, (f"The harness as it was before your fix ({sha[:10]}) is running from the same start at the same "
+                     f"time ({tid}); the test passes only if that run does not meet the criterion.")
+
+    def end_before(self, reason, crashed=None):
+        stop_process(self.before["process"])
+        info = dict(self.before["info"], status="ended", end_reason=reason, ended=time.time(), crashed=crashed)
+        info["server"] = lib.judge(info["tid"], info["criterion"])
+        lib.write_json(os.path.join(self.before["directory"], "test.json"), info)
+        log(f"baseline {info['tid']} ended: {reason}; criterion {'met' if info['server']['met'] else 'not met'}")
+        self.before = None
 
     def end_test(self, reason, crashed=None):
         stop_process(self.test["process"])
         info = dict(self.test["info"], status="ended", end_reason=reason, ended=time.time(), crashed=crashed)
+        info["server"] = lib.judge(info["tid"], info["criterion"])
         lib.write_json(os.path.join(self.test["directory"], "test.json"), info)
-        log(f"short test {info['tid']} ended: {reason}")
+        log(f"short test {info['tid']} ended: {reason}; criterion {'met' if info['server']['met'] else 'not met'}")
         self.test_ended_at = time.time()
         self.test = None
         self.test_stop = False
@@ -586,13 +675,31 @@ class Controller:
         else:
             entry["missed"] = True
             self.state["missed"] += 1
+        said = entry.get("stuck", {}).get("verdict")
+        verdict, why = self.decide(measured, said)
+        entry.update(decided=verdict, decided_why=why)
         self.save()
         lib.append_jsonl(self.play_dir("checks.jsonl"), entry)
         self.render_checks()
-        verdict = entry.get("stuck", {}).get("verdict")
-        log(f"check {number} of {self.pid}: {'missed' if not ok else verdict}; controller recommended "
-            f"{measured['recommendation']}")
+        log(f"check {number} of {self.pid}: {'missed' if not ok else said}; controller recommended "
+            f"{measured['recommendation']}; decided {verdict} ({why})")
         return verdict
+
+    def decide(self, measured, said):
+        recommended = measured["recommendation"]
+        if recommended == "stuck":
+            if said == "progressing" and not self.state.get("deferred"):
+                self.state["deferred"] = True
+                return "progressing", ("the server's counts say stuck; the check disagreed, which holds the "
+                                       "playthrough open for one more check and no longer")
+            return "stuck", f"the server's counts say stuck ({measured['why']})"
+        self.state["deferred"] = False
+        if recommended == "progressing":
+            if said == "stuck" and not measured.get("hard_15"):
+                return "stuck", ("the check judged it stuck, and the server counted no new map, story event, flag, "
+                                 "badge or level in the last 15 minutes")
+            return "progressing", f"the server's counts say progressing ({measured['why']})"
+        return said, "the server has too little to go on, so the check's verdict stands"
 
     def render_checks(self):
         lines = [f"# Checks of {self.pid}", ""]
@@ -601,7 +708,8 @@ class Controller:
             lines += [f"## Check {row['check']}: {row['utc']} UTC, minute {row['minutes']}", "",
                       f"Latest checkpoint: {checkpoint}", "", row["signal_text"], ""]
             if row.get("missed"):
-                lines += ["The check was not completed.", ""]
+                lines += ["The check was not completed."
+                          + (f" Decided: {row['decided']}. {row['decided_why']}" if row.get("decided") else ""), ""]
                 continue
             lines += [f"**Intentions.** {row['summary']['intentions']}", "",
                       f"**Plans.** {row['summary']['plans']}", "",
@@ -611,9 +719,11 @@ class Controller:
                 lines += [f"- Issue `{issue['code']}` at `{issue['locus']}`: {issue['observation']} "
                           f"Cause: {issue['cause']} Correct behaviour: {issue['correct_behavior']}"]
             stuck = row["stuck"]
-            lines += ["", f"**Verdict: {stuck['verdict']}.** {stuck['reasoning']}"
+            lines += ["", f"**The check's verdict: {stuck['verdict']}.** {stuck['reasoning']}"
                       + (f" Disagreement with the controller: {stuck['disagreement']}"
                          if stuck.get("disagreement") else ""), ""]
+            if row.get("decided"):
+                lines += [f"**Decided: {row['decided']}.** {row['decided_why']}", ""]
         lib.write_text(self.play_dir("checks.md"), "\n".join(lines) + "\n")
 
     def render_issues(self, name, title):
@@ -646,12 +756,18 @@ class Controller:
         reviewed = lib.read_jsonl(self.play_dir("screen_review.jsonl"))
         self.set_context(pid=self.pid, game=self.game, expectations=expectations, screen_review=bool(reviewed),
                          mismatches=[r["episode"] for r in reviewed if r.get("mismatch")])
+        played = lib.read_json(self.play_dir("playthrough.json")) or {}
+        small, big = lib.quota(played.get("minutes") or 0, str(played.get("end_reason")).startswith("the harness crashed"))
+        self.state["quota"] = {"issues": small, "big": big}
+        self.save()
+        log(f"{self.pid} played {played.get('minutes')} minutes ({played.get('end_reason')}): {small} issue(s) and "
+            f"{big} larger issue(s) will be worked on")
         staged, _ = self.run_agent("conclude", prompt(
             "conclude", PID=self.pid, GAME=self.game, DIR=self.play_dir(),
             LOG=os.path.join(RUN_LOGS, f"{self.pid}.log"), LIMIT=lib.keep_limit(self.pid),
             CANDIDATES=bullet(lib.candidates(self.pid)), EXPECTATIONS=bullet(expectations),
             PREVIOUS=os.path.join(lib.PLAYS, previous, "issues.md") if previous else "(there is none yet)",
-            TOP=lib.ISSUES_PER_CYCLE), ["saves", "issues", "summary"])
+            TOP=small, MINUTES=played.get("minutes")), ["saves", "issues", "summary"])
         points = {f"{self.pid}:{row['id']}": row for row in lib.checkpoints(self.pid)}
         lib.write_jsonl(self.play_dir("save_states.jsonl"),
                         [dict(row, server_save=points[row["id"]]["server_save"])
@@ -659,8 +775,9 @@ class Controller:
         issues = sorted((staged.get("issues") or {"issues": []})["issues"], key=lambda row: row["rank"])
         for row in issues:
             row["fix"] = None
-            row["skipped"] = row["rank"] > lib.ISSUES_PER_CYCLE
+            row["skipped"] = row["rank"] > small
         lib.write_jsonl(self.play_dir("issues.jsonl"), issues)
+        lib.settle_fixes(self.pid, self.game, played.get("minutes") or 0, issues)
         self.render_issues("issues", "Issues")
         summary = staged.get("summary") or {"summary": "The conclusion step did not produce a summary.",
                                             "expectations": []}
@@ -696,7 +813,11 @@ class Controller:
             ["confirm", "fix"] if step == "deepdive" else ["fix"])
         if self.test is not None:
             self.end_test("the issue step ended")
-        tests = [f"{tid}: {lib.test_result(tid)}" for tid in self.context.get("tests", [])]
+        if self.before is not None:
+            self.end_before("the issue step ended")
+        drop_baseline_tree()
+        ran = self.context.get("tests", [])
+        tests = [f"{tid}: {lib.test_result(tid)}" for tid in ran]
         if ok:
             draft = staged["fix"]
             fix = {"status": draft["status"], "commits": lib.commits_between(start_sha)
@@ -714,6 +835,19 @@ class Controller:
                 other["fix"] = fix
         lib.write_jsonl(self.play_dir(f"{name}.jsonl"), rows)
         self.render_issues(name, "Issues" if name == "issues" else "Larger issues")
+        if fix["status"] in ("fixed", "unverified"):
+            key = f"{self.pid}:{row['id']}"
+            lib.append_jsonl(lib.FIXES, {"key": key, "pid": self.pid, "cycle": self.state["cycle"], "game": self.game,
+                                         "status": "tested" if fix["status"] == "fixed" else "unverified",
+                                         "how": fix["status"], "commits": fix["commits"], "t": time.time()})
+            lib.render_fixes()
+            passed = lib.read_json(os.path.join(lib.TESTS, ran[-1], "test.json")) if ran else None
+            if fix["status"] == "fixed" and passed:
+                cases = [case for case in lib.read_jsonl(lib.CASES) if case["id"] != key]
+                cases.append({"id": key, "game": passed["game"], "from": passed["from"],
+                              "criterion": passed["criterion"], "minutes": passed["minutes"],
+                              "what": passed["test"], "cycle": self.state["cycle"], "fails": 0, "last_run": 0})
+                lib.write_jsonl(lib.CASES, cases[-lib.REGRESSION_MAX:])
         log(f"{row['id']} of {self.pid}: {fix['status']}, commits {[c[:10] for c in fix['commits']]}, tests {tests}")
         log_lint(f"after {row['id']} of {self.pid}")
 
@@ -725,8 +859,11 @@ class Controller:
                 return
             self.solve(name, step, rows[0])
 
+    def quota(self, kind, default):
+        return (self.state.get("quota") or {}).get(kind, default)
+
     def phase_deepdive(self):
-        self.solve_all("issues", "deepdive", lib.ISSUES_PER_CYCLE)
+        self.solve_all("issues", "deepdive", self.quota("issues", lib.ISSUES_PER_CYCLE))
         self.state.update(phase="big_identify")
         self.save()
 
@@ -748,13 +885,26 @@ class Controller:
                     rows.append(f"{other}:{row['id']} ({status}{repeats}): {text}")
         return bullet(rows)
 
+    def battery_text(self):
+        path = os.path.join(lib.BATTERY, "battery.md")
+        if not os.path.exists(path):
+            return "(no battery has been run yet)"
+        with open(path) as f:
+            return f"{path}:\n\n{f.read().strip()}"
+
     def phase_big_identify(self):
-        self.set_context(pid=self.pid, game=self.game)
+        most = self.quota("big", lib.BIG_ISSUES_PER_CYCLE)
+        self.set_context(pid=self.pid, game=self.game, max_big=most)
         previous = self.previous_pid()
-        staged, _ = self.run_agent("big_identify", prompt(
-            "big_identify", PID=self.pid, GAME=self.game, DIR=self.play_dir(), MAX=lib.BIG_ISSUES_PER_CYCLE,
-            PREVIOUS=os.path.join(lib.PLAYS, previous) if previous else "(there is none yet)",
-            HISTORY=self.issue_history()), ["big_issues"])
+        staged = {}
+        if most:
+            staged, _ = self.run_agent("big_identify", prompt(
+                "big_identify", PID=self.pid, GAME=self.game, DIR=self.play_dir(), MAX=most,
+                PREVIOUS=os.path.join(lib.PLAYS, previous) if previous else "(there is none yet)",
+                HISTORY=self.issue_history(), LEDGER=lib.fixes_summary(), BATTERY=self.battery_text(),
+                METRICS=lib.render_metrics()), ["big_issues"])
+        else:
+            log(f"{self.pid} was too short to show a larger issue; the step is skipped")
         issues = sorted((staged.get("big_issues") or {"issues": []})["issues"], key=lambda row: row["rank"])
         for row in issues:
             row["fix"] = None
@@ -765,9 +915,162 @@ class Controller:
         log(f"larger issues of {self.pid}: {len(issues)}")
 
     def phase_big_solve(self):
-        self.solve_all("big_issues", "big_solve", lib.BIG_ISSUES_PER_CYCLE)
+        self.solve_all("big_issues", "big_solve", self.quota("big", lib.BIG_ISSUES_PER_CYCLE))
+        self.state.update(phase="regress")
+        self.save()
+
+    def side_runs(self, runs):
+        results = []
+        waiting = list(runs)
+        going = []
+        while waiting or going:
+            while waiting and len(going) < lib.SIDE_RUNS:
+                run = waiting.pop(0)
+                directory = os.path.join(lib.TESTS, run["tid"])
+                os.makedirs(directory, exist_ok=True)
+                info = dict(run, cycle=self.state["cycle"], started=time.time(), commit=lib.head(), status="running")
+                process, info["command"] = launch(run["tid"], run["game"], run.get("from"), directory,
+                                                  scene=run.get("scene"))
+                lib.write_json(os.path.join(directory, "test.json"), info)
+                going.append((info, process, directory))
+            time.sleep(5)
+            self.check_stop()
+            for item in list(going):
+                info, process, directory = item
+                reason = crashed = None
+                if process.poll() is not None:
+                    crashed = lib.crash(os.path.join(RUN_LOGS, f"{info['tid']}.log"))
+                    reason = f"the harness crashed ({crashed})" if crashed else "the run ended by itself"
+                elif time.time() - info["started"] >= info["minutes"] * 60:
+                    reason = f"the {info['minutes']}-minute limit"
+                elif info.get("criterion") and lib.judge(info["tid"], info["criterion"])["met"]:
+                    reason = "the pass criterion was met"
+                if reason is None:
+                    continue
+                stop_process(process)
+                going.remove(item)
+                info.update(status="ended", end_reason=reason, ended=time.time(), crashed=crashed,
+                            measured=lib.measure(info["tid"]))
+                if info.get("criterion"):
+                    info["server"] = lib.judge(info["tid"], info["criterion"])
+                lib.write_json(os.path.join(directory, "test.json"), info)
+                log(f"{info['kind']} run {info['tid']} ended: {reason}")
+                results.append(info)
+        return results
+
+    def phase_regress(self):
+        cycle = self.state["cycle"]
+        cases = lib.read_jsonl(lib.CASES)
+        usable = [case for case in cases if case["cycle"] < cycle and not case.get("retired")
+                  and (case["from"] == lib.BEGINNING or self.usable_checkpoint(case["from"])[1] is None)]
+        picked = sorted(usable, key=lambda case: (case.get("last_run", 0), case["cycle"]))[:lib.REGRESSION_CASES]
+        lines = [f"# Regression cases run on the harness after cycle {cycle}", ""]
+        if picked and lib.lint():
+            lines.append("Not run: the harness has undefined names.")
+            picked = []
+        runs = [{"tid": f"r{cycle:03d}_{n + 1}_{short(case['game'])}", "kind": "regression", "case": case["id"],
+                 "game": case["game"], "from": case["from"], "criterion": case["criterion"],
+                 "minutes": case["minutes"]} for n, case in enumerate(picked)]
+        results = {info["case"]: info for info in self.side_runs(runs)} if runs else {}
+        ledger = lib.read_jsonl(lib.FIXES)
+        failed = []
+        for case in cases:
+            info = results.get(case["id"])
+            if info is None:
+                continue
+            met = bool(info["server"]["met"])
+            case.update(last_run=cycle, fails=0 if met else case.get("fails", 0) + 1)
+            lines.append(f"- {case['id']} ({info['tid']}, from {case['from']}): "
+                         f"{'passed' if met else 'FAILED'}: {lib.criterion_text(case['criterion'])}; measured "
+                         f"{info['measured']}. It tests: {case['what']}")
+            if not met:
+                failed.append(case["id"])
+            if case["fails"] >= 2:
+                case["retired"] = cycle
+                for row in ledger:
+                    if row["key"] == case["id"] and row["status"] in ("tested", "held"):
+                        row.update(status="regressed", regressed_in=cycle)
+        if not runs and len(lines) == 2:
+            lines.append("No case from an earlier cycle can be run yet.")
+        lib.write_jsonl(lib.CASES, cases)
+        lib.write_jsonl(lib.FIXES, ledger)
+        lib.render_fixes()
+        lib.write_text(self.play_dir("regressions.md"), "\n".join(lines) + "\n")
+        log(f"regression cases after cycle {cycle}: {len(runs)} run, failed {failed}")
         self.state.update(phase="iteration")
         self.save()
+
+    def phase_battery(self):
+        cycle = self.state["cycle"]
+        runs = []
+        if not lib.lint():
+            runs = [{"tid": f"c{cycle:03d}_{short(game)}", "kind": "cold", "game": game, "from": lib.BEGINNING,
+                     "minutes": lib.COLD_MINUTES} for game in GAMES]
+            scenes = sorted((game, name) for game, names in (server("GET", "/scenes").get("scenes") or {}).items()
+                            for name in names)
+            first = (cycle // max(1, lib.BATTERY_EVERY)) * lib.SCENES_PER_BATTERY
+            for n in range(min(lib.SCENES_PER_BATTERY, len(scenes))):
+                game, name = scenes[(first + n) % len(scenes)]
+                runs.append({"tid": f"s{cycle:03d}_{n + 1}_{short(game)}", "kind": "scene", "game": game,
+                             "scene": name, "minutes": lib.SCENE_MINUTES})
+        runs = [run for run in runs if not os.path.exists(os.path.join(lib.TESTS, run["tid"]))]
+        rows = []
+        for info in self.side_runs(runs):
+            measured = info["measured"] or {}
+            row = {"tid": info["tid"], "kind": info["kind"], "game": info["game"], "scene": info.get("scene"),
+                   "minutes": info["minutes"], "crashed": info["crashed"],
+                   **{key: measured.get(key) for key in ("steps", "new_tiles", "maps_reached", "events", "new_flags",
+                                                         "badges_held", "at")}}
+            if info["kind"] == "scene":
+                row["alive"] = not info["crashed"] and (measured.get("steps") or 0) >= lib.SCENE_ALIVE_STEPS
+                row["moved"] = row["alive"] and ((measured.get("new_tiles") or 0) >= lib.SCENE_MOVED_TILES
+                                                 or bool(measured.get("new_maps") or measured.get("new_events")
+                                                         or measured.get("new_flags")))
+            rows.append(row)
+        if rows:
+            lib.write_json(os.path.join(lib.BATTERY, f"{cycle:03d}.json"),
+                           {"cycle": cycle, "commit": lib.head(), "t": time.time(), "rows": rows})
+            self.render_battery()
+        log(f"battery before cycle {cycle}: {len(rows)} run(s)")
+        self.state.update(phase="start")
+        self.save()
+
+    def render_battery(self):
+        lines = ["# Battery: the harness from a cold start, scored by the server", "",
+                 "Every few cycles the controller runs the current harness with empty memory: from the beginning of "
+                 f"each game for {lib.COLD_MINUTES:g} minutes, and from places it has never started in (\"scenes\") "
+                 f"for {lib.SCENE_MINUTES:g} minutes each. A scene is `alive` when the harness took at least "
+                 f"{lib.SCENE_ALIVE_STEPS} accepted steps without crashing, and `moved` when it also stood on "
+                 f"{lib.SCENE_MOVED_TILES} new grid spots or reached a new map, story event or flag. The runs are "
+                 "under /work/tests/<run>; digest.py reads them.", ""]
+        best = {}
+        for name in sorted(os.listdir(lib.BATTERY)):
+            battery = lib.read_json(os.path.join(lib.BATTERY, name)) if name.endswith(".json") else None
+            if not battery:
+                continue
+            lines += [f"## Before cycle {battery['cycle']} (harness {battery['commit'][:10]})", ""]
+            for row in battery["rows"]:
+                if row["kind"] == "cold":
+                    reached = (row["maps_reached"] or 0, row["events"] or 0)
+                    worse = row["game"] in best and reached < best[row["game"]][0]
+                    lines.append(f"- cold start, {row['game']} ({row['tid']}): {row['maps_reached']} maps, "
+                                 f"{row['events']} story events, {row['badges_held']} badge(s), {row['steps']} steps"
+                                 + (f"; CRASHED: {row['crashed']}" if row["crashed"] else "")
+                                 + (f"; WORSE than before cycle {best[row['game']][1]} ({best[row['game']][0][0]} "
+                                    f"maps, {best[row['game']][0][1]} events)" if worse else ""))
+                    if row["game"] not in best or reached > best[row["game"]][0]:
+                        best[row["game"]] = (reached, battery["cycle"])
+            scenes = [row for row in battery["rows"] if row["kind"] == "scene"]
+            if scenes:
+                lines.append(f"- scenes: {sum(1 for r in scenes if r['alive'])} of {len(scenes)} alive, "
+                             f"{sum(1 for r in scenes if r['moved'])} moved")
+                lines += [f"  - {row['game']} {row['scene']} ({row['tid']}): {row['steps']} steps, "
+                          f"{row['new_tiles']} new grid spots"
+                          + (f"; CRASHED: {row['crashed']}" if row["crashed"] else
+                             "" if row["moved"] else "; DID NOT MOVE" if row["alive"] else "; NOT ALIVE")
+                          for row in scenes]
+            lines.append("")
+        lib.write_text(os.path.join(lib.BATTERY, "battery.md"), "\n".join(lines) + "\n")
 
     def phase_iteration(self):
         rows = lib.read_jsonl(self.play_dir("issues.jsonl")) + lib.read_jsonl(self.play_dir("big_issues.jsonl"))
@@ -777,11 +1080,14 @@ class Controller:
         unconfirmed = [row for row in rows if row.get("fix") and row["fix"]["status"] == "not_confirmed"]
         self.set_context(pid=self.pid, game=self.game, fixed=fixed, deferred=deferred, games=GAMES)
         cycle = self.state["cycle"]
+        metrics = self.cycle_metrics(len(fixed))
+        regressions = self.play_dir("regressions.md")
         staged, ok = self.run_agent("iteration", prompt(
             "iteration", PID=self.pid, GAME=self.game, DIR=self.play_dir(), CYCLE=cycle,
             NEXT_GAME=GAMES[cycle % len(GAMES)], FIXED=bullet(f"{r['issue']} ({r['status']}): {[c[:10] for c in r['commits']]}"
                                                               for r in fixed),
-            DEFERRED=bullet(deferred), TESTS=lib.TESTS,
+            DEFERRED=bullet(deferred), TESTS=lib.TESTS, REGRESSIONS=regressions, LEDGER=lib.fixes_summary(),
+            METRICS=metrics,
             UNCONFIRMED=bullet(f"{r['id']}: {r['fix']['note']}" for r in unconfirmed)), ["iteration"])
         draft = staged.get("iteration") or {
             "summary": "The iteration step did not produce a summary.", "expectations": [],
@@ -797,18 +1103,42 @@ class Controller:
         lines += [f"- {row['id']}: {row['fix']['note']}" for row in unconfirmed] or ["- none"]
         lines += ["", "## What the next playthroughs should show", ""]
         lines += [f"- ({row['game']}) {row['text']}" for row in draft["expectations"]] or ["- none"]
+        lines += ["", "## Progress and cost", "", metrics, "", "## Fixes so far", "", lib.fixes_summary()]
+        if os.path.exists(regressions):
+            with open(regressions) as f:
+                lines += ["", f.read().strip().replace("# Regression", "## Regression", 1)]
         lib.write_text(os.path.join(lib.ITERATIONS, f"{cycle:03d}.md"), "\n".join(lines) + "\n")
         self.delete_checkpoints()
         log(f"iteration {cycle} written; {len(fixed)} fixed, {len(deferred)} deferred, "
             f"{len(unconfirmed)} not confirmed")
-        self.state.update(cycle=cycle + 1, phase="start", pid=None)
+        self.state.update(cycle=cycle + 1, phase=self.phase_after_iteration(cycle + 1), pid=None, quota=None)
         self.save()
+
+    def phase_after_iteration(self, cycle):
+        return "battery" if lib.BATTERY_EVERY > 0 and (cycle - 1) % lib.BATTERY_EVERY == 0 else "start"
+
+    def cycle_metrics(self, fixes):
+        cycle = self.state["cycle"]
+        rows = [row for row in lib.read_jsonl(lib.METRICS) if row["cycle"] != cycle]
+        info = lib.read_json(self.play_dir("playthrough.json")) or {}
+        measured = lib.measure(self.pid, info.get("started", 0), info.get("ended")) or {}
+        total = spent()
+        before = [row["spent"] for row in rows if row.get("spent") is not None]
+        gain = (measured.get("new_maps") or 0) + (measured.get("new_events") or 0) + (measured.get("badges") or 0)
+        rows.append({"cycle": cycle, "pid": self.pid, "game": self.game, "minutes": info.get("minutes"),
+                     "steps": measured.get("steps"), "new_maps": measured.get("new_maps"),
+                     "new_events": measured.get("new_events"), "badges": measured.get("badges"), "gain": gain,
+                     "spent": total, "cost": None if total is None else round(total - (before[-1] if before else 0), 2),
+                     "fixes": fixes, "harness_lines": lib.harness_lines()})
+        lib.write_jsonl(lib.METRICS, rows)
+        return lib.render_metrics()
 
     def delete_checkpoints(self):
         info = lib.read_json(self.play_dir("playthrough.json")) or {}
         keep = {row["id"] for row in lib.read_jsonl(self.play_dir("save_states.jsonl"))}
         if info.get("final_checkpoint"):
             keep.add(info["final_checkpoint"])
+        keep |= {case["from"] for case in lib.read_jsonl(lib.CASES) if not case.get("retired")}
         runs = [(self.pid, self.game)]
         for tid in sorted(os.listdir(lib.TESTS)):
             test = lib.read_json(os.path.join(lib.TESTS, tid, "test.json")) or {}

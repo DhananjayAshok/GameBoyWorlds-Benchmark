@@ -51,7 +51,7 @@ class Policy:
                        transitions=True)
         if kind == "train":
             return cls(kind=kind, splits_open=splits.PLAYTHROUGH_SPLITS,
-                       splits_listed=splits.PLAYTHROUGH_SPLITS, free_play=False, state_mode="full",
+                       splits_listed=splits.PLAYTHROUGH_SPLITS, free_play=True, state_mode="full",
                        state_optional=True, save_load=True, reset_again=True,
                        max_steps=PLAYTHROUGH_MAX_STEPS, long_running=True, controller="state_wise",
                        transitions=True, train_games_only=True, named_saves=True, opening_replaces=True)

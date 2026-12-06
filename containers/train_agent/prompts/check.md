@@ -47,7 +47,10 @@ Write the check as JSON to /work/cycle/drafts/check.json, in this shape
   server counted and the earlier summaries. The player is stuck if, across the summaries, it is not meaningfully
   advancing through the game and reaching new ground: staying in the same area too long, losing to the same
   opponent again, repeating the same plan with the same result. A playthrough that is busy is not thereby
-  progressing. The controller's recommendation above is advice, and your verdict decides: `stuck` ends this
+  progressing. The controller decides from the server's counts, and your verdict changes its decision in three
+  cases only. When the counts say stuck, your `progressing` holds the playthrough open for one more check, once.
+  When the counts say progressing, your `stuck` ends it if the server also counted no new map, story event, flag,
+  badge or level in the last 15 minutes. When the counts are unclear, your verdict stands. `stuck` ends this
   playthrough at once and starts the work of fixing what stopped it, which is the right call for a run that is
   going nowhere. If your verdict differs from the recommendation, `disagreement` must say what you see that the
   counters do not, with evidence.

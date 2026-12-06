@@ -561,3 +561,27 @@ not see it.
   as pacing along the north fence without triggering Oak, not a freeze; Crystal's episode 4 as reaching the table
   with Cyndaquil's picture open; and Crystal's episode 3 was flagged: the harness called Elm's dialogue finished
   while it was still going (the problem the deep dive later filed as I4).
+
+## 2026-12-05: the cycle judges itself from the server, after a review of the argon run
+
+The argon run (35 playthroughs, $2,447) ended at 2 badges on Red and 3 on Crystal with none gained in its last
+11 playthroughs, and its harness froze on the first unfamiliar screen of each held-out game. What the review
+found, and what changed:
+
+- **The harness was never replayed from a game's start** (3 of 35 playthroughs, none of 311 short tests).
+  A battery now runs it with empty memory before cycle 1 and every 4 cycles: from the beginning of each game for
+  20 minutes, and for 3 minutes each from start points of the training games it never starts in. The only other
+  hacks the benchmark has are the two held-out games, so the battery does not use them.
+- **"Fixed" was graded by the fixer** (238 fixed; 57% of all issues were repeats). A short test now states a
+  criterion the server measures, runs against the pre-fix commit from the same checkpoint, and passes only when
+  the fix meets it and the old harness does not. Kept fixes are followed (held, came back, regressed).
+- **Stuck verdicts overrode the counts** (progressing 41 times out of the 50 the controller said stuck). The
+  controller now decides; a check can defer a stop once, or bring one forward when the server shows no progress.
+  45 minutes with no new map, event, flag, badge or level is stuck even while new grid spots are added.
+- **No fix was checked against earlier ones.** Passed tests are kept as regression cases and a sample runs after
+  each cycle.
+- **The harness only grew** (+46,275 lines, -1,187). A fix for an issue that came back must not add net lines.
+- **Every cycle made 5 + 3 fixes whatever it had seen.** The quota follows the minutes played.
+- **Each cycle's gain and cost** are written to `metrics.md` and shown to the larger-issues and iteration steps.
+- **Not run end to end yet:** the functions that measure runs were checked on the argon run's records; the new
+  phases and the baseline worktree have not been through a live cycle.
