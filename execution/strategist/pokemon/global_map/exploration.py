@@ -401,7 +401,7 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
     else:
         lines.append("Every reachable edge of this area has been explored; the way on is a door, "
                      "stairs or a path you have not tried.")
-        untried = untried_object_lines(gmap)
+        untried = untried_object_lines(gmap, register=True)
         if untried:
             lines.append("Important: " + untried[0] + " Task the player with doing that for these objects now, "
                          "before leaving this area or calling it a dead end.")

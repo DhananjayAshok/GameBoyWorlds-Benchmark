@@ -458,11 +458,11 @@ EXIT_BUCKET = 4
 EXIT_TRIES_LIMIT = 2
 
 
-def untried_object_lines(gmap: GlobalMap) -> List[str]:
+def untried_object_lines(gmap: GlobalMap, register: bool = False) -> List[str]:
     if gmap.is_indoor_building_segment(gmap.segment) or any(
             door["leads_to"] is None for door in gmap.reachable_door_list()):
         return []
-    cells = gmap.untried_objects()
+    cells = gmap.untried_objects(register=register)
     if not cells:
         return []
     px, py = gmap.pos

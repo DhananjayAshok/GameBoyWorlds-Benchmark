@@ -1704,7 +1704,7 @@ class GlobalMap(StrategistArtifact):
         dx, dy = DIRECTIONS[direction]
         self.probed.setdefault(segment, set()).add((pos[0] + dx, pos[1] + dy))
 
-    def untried_objects(self, limit: int = UNTRIED_OBJECTS_SHOWN) -> List[Cell]:
+    def untried_objects(self, limit: int = UNTRIED_OBJECTS_SHOWN, register: bool = False) -> List[Cell]:
         seg = self.segments[self.segment]
         if not seg or self.pos is None:
             return []
@@ -1727,8 +1727,9 @@ class GlobalMap(StrategistArtifact):
         found.sort(key=lambda cell: (cell not in offered, abs(cell[0] - self.pos[0]) + abs(cell[1] - self.pos[1])))
         room = max(0, UNTRIED_OFFERS_PER_AREA - sum(1 for cell in offered if cell not in found))
         found = found[:min(limit, room)]
-        for cell in found:
-            offered.setdefault(cell, self.offer_episode)
+        if register:
+            for cell in found:
+                offered.setdefault(cell, self.offer_episode)
         return found
 
     def _relabel_walked_tiles(self, lookup: Dict[str, Any]) -> None:
