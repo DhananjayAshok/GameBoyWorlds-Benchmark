@@ -75,6 +75,8 @@ Reasoning: <why, referring to what is visible in image 2>
             self._parameters["executor_vlm_kind"] = vlm_kind
         self._vlm = ExecutorVLM(parameters=self._parameters)
         self._max_new_tokens = self._parameters.get("executor_vlm_max_new_tokens", 512)
+        self._last_terminated = False
+        self._last_truncated = False
         self._last_frame_changed = True
         self._last_reasoning: Optional[str] = None
         self._current_call: Optional[LogRecord] = None

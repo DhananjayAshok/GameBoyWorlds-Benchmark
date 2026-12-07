@@ -2,8 +2,7 @@ from execution.executors import Executor
 from execution.executors.executor import make_executor_class
 from execution.executors.policies import (AVAILABLE_ACTION_POLICIES,
                                           AVAILABLE_HISTORY_POLICIES)
-from execution.executors.world_model import (WORLD_MODEL_EXECUTOR, WorldModelExecutor,
-                                             make_world_model_executor_class)
+from execution.executors.world_model import WORLD_MODEL_EXECUTOR, WorldModelExecutor
 from execution.supervisors import (DummySupervisor, InfoSubgoalSupervisor,
                                    RevisingSupervisor, SubgoalSupervisor, Supervisor)
 

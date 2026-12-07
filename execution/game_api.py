@@ -12,11 +12,7 @@ try:
     from gameboy_worlds.interface.pokemon.actions import (HARD_MAX_STEPS, BattleMenuAction, InteractAction,
                                                           MenuAction, MoveStepsAction, OpenMenuAction,
                                                           PassDialogueAction, PickAttackAction)
-
-    STAND_IN = False
 except ImportError:
-    STAND_IN = True
-
     HARD_MAX_STEPS = 20
 
     class AgentState(Enum):
@@ -65,7 +61,7 @@ except ImportError:
         pass
 
     class OpenMenuAction(HighLevelAction):
-        pass
+        options = ("pokedex", "pokemon", "bag", "trainer")
 
     class StateParser:
         @staticmethod

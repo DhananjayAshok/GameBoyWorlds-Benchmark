@@ -2,9 +2,21 @@ from __future__ import annotations
 
 from typing import List, Optional, Type
 
-from execution.game_api import HighLevelAction
+from execution.game_api import HighLevelAction, LowLevelAction, LowLevelActions, WaitAction
 
 from execution.executors.base import MAX_CONSECUTIVE_INVALID, Executor
+from utils import log_info
+
+WATCHDOG_DEAD_STEPS = 4
+WATCHDOG_LADDER = (
+    ("a", LowLevelActions.PRESS_BUTTON_A), ("b", LowLevelActions.PRESS_BUTTON_B),
+    ("start", LowLevelActions.PRESS_BUTTON_START), ("up", LowLevelActions.PRESS_ARROW_UP),
+    ("down", LowLevelActions.PRESS_ARROW_DOWN), ("left", LowLevelActions.PRESS_ARROW_LEFT),
+    ("right", LowLevelActions.PRESS_ARROW_RIGHT),
+)
+WATCHDOG_WAITS = 6
+STILL_STEPS_NOTE = 40
+WATCHDOG_SETTLE_MARKS = ("_last_settled_step", "_last_dialogue_settled_step")
 from execution.executors.policies import (AVAILABLE_ACTION_POLICIES,
                                           AVAILABLE_HISTORY_POLICIES)
 from execution.report import EnvironmentStepRecord, StepRecord
@@ -42,6 +54,9 @@ You are playing a GameBoy game. The current screen is shown in the image.
             )
         self._action_policy = action_policy
         self._history_policy = history_policy
+        self._last_terminated = False
+        self._last_truncated = False
+        self._last_accepted = True
         # Set before super().__init__, which runs the whole episode.
         super().__init__(env, task, max_steps, **kwargs)
 
@@ -60,17 +75,38 @@ You are playing a GameBoy game. The current screen is shown in the image.
             return None
         return self._take_action(action_class, **(kwargs or {}))
 
-    def _take_action(self, action_class: Type[HighLevelAction], **kwargs) -> EnvironmentStepRecord:
-        before_info = self._env.get_info()
-        frame_before = before_info["core"]["current_frame"]
+    def _take_action(
+        self,
+        action_class: Type[HighLevelAction],
+        *,
+        record_step: bool = True,
+        **kwargs,
+    ) -> EnvironmentStepRecord:
+        record, result = self._step_once(action_class, kwargs)
+        if record_step:
+            self._record_step(record)
+        streak = result.get("dead_streak") or 0
+        if (streak and streak % WATCHDOG_DEAD_STEPS == 0 and not self._last_terminated
+                and not self._last_truncated and not issubclass(action_class, WaitAction)):
+            self._unstick(record, streak)
+        self._last_frame_changed = record.frame_changed
+        return record
+
+    def _step_once(self, action_class: Type[HighLevelAction], kwargs: dict):
+        frame_before = self._env.get_info()["core"]["current_frame"]
         obs, reward, terminated, truncated, info = self._env.step_high_level_action(
             action_class, **kwargs
         )
-        if "previous_action_details" in info.get("core", {}):
+        if info.get("invalid_action"):
+            transition_states, action_success = [], -1
+        elif "previous_action_details" in info.get("core", {}):
             _, _, transition_states, action_success, _ = info["core"]["previous_action_details"]
         else:
             transition_states, action_success = [], -1
-
+        result = info["core"].get("step_result") or {}
+        if result.get("nudged"):
+            log_info(f"The screen had not changed for {STILL_STEPS_NOTE} steps while waiting for a press; the "
+                     f"environment wrapper pressed {result['nudged']}.", self._parameters)
         record = EnvironmentStepRecord(
             frame_before=frame_before,
             frame_after=info["core"]["current_frame"],
@@ -80,12 +116,45 @@ You are playing a GameBoy game. The current screen is shown in the image.
             action_success=action_success,
             reward=reward,
             frame_changed=info["core"]["frame_changed"],
+            accepted=result.get("accepted", not info.get("invalid_action")),
+            changed=result.get("changed", bool(info["core"]["frame_changed"])),
         )
-        self._record_step(record)
         self._last_terminated = terminated
         self._last_truncated = truncated
-        self._last_frame_changed = record.frame_changed
-        return record
+        if not issubclass(action_class, WaitAction):
+            self._last_accepted = record.accepted
+        return record, result
+
+    def _unstick(self, record: EnvironmentStepRecord, streak: int) -> None:
+        screen = self._env.get_info().get("pokemon_core", {}).get("screen")
+        kind = getattr(screen, "kind", "unrecognised")
+        if kind == "overworld":
+            return
+        tried = []
+        winner = None
+        buttons = [press for press in WATCHDOG_LADDER if press[0] == "b"] if getattr(screen, "has_choices", False) \
+            else WATCHDOG_LADDER
+        ladder = [(name, LowLevelAction, {"low_level_action": button}) for name, button in buttons]
+        ladder += [("wait", WaitAction, {})] * WATCHDOG_WAITS
+        for name, action_class, kwargs in ladder:
+            step, _ = self._step_once(action_class, kwargs)
+            if self._current_call is not None:
+                self._record_step(step)
+            tried.append(name)
+            if (step.accepted and step.changed) or self._last_terminated or self._last_truncated:
+                winner = name
+                record.frame_after = step.frame_after
+                record.frame_changed = True
+                record.changed = True
+                record.watchdog = name
+                break
+        for mark in WATCHDOG_SETTLE_MARKS:
+            for env in (self._env, getattr(self._env, "_env", None)):
+                if env is not None and mark in getattr(env, "__dict__", {}):
+                    setattr(env, mark, None)
+        log_info(f"Watchdog: {streak} actions in a row were rejected or changed nothing on a {kind} screen. "
+                 f"Tried {', '.join(tried)}: "
+                 + (f"{winner} changed the screen." if winner else "nothing changed the screen."), self._parameters)
 
     @staticmethod
     def _error_block(error_message: Optional[str]) -> str:

@@ -35,15 +35,3 @@ def draw_box(frame: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> Image.Ima
     rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
     cv2.rectangle(rgb, (x0, y0), (x1, y1), BOX_COLOR, 1)
     return Image.fromarray(rgb)
-
-
-def draw_cell_box(frame: np.ndarray, cell: Tuple[int, int]) -> Image.Image:
-    return draw_box(frame, *cell_box(*cell))
-
-
-def recombine_grid(cells: Dict[Tuple[int, int], np.ndarray]) -> np.ndarray:
-    xs = sorted({x for x, _ in cells})
-    ys = sorted({y for _, y in cells}, reverse=True)
-    return np.concatenate(
-        [np.concatenate([cells[(x, y)] for x in xs], axis=1) for y in ys], axis=0
-    )

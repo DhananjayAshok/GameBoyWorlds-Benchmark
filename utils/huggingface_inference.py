@@ -184,7 +184,7 @@ class HuggingFaceModel(HuggingFaceModelBase, InferenceModel):
     ) -> dict[str, Any]:
         if self.is_defunct:
             log_error(
-                f"Cannot run inference on defunct model.",
+                "Cannot run inference on defunct model.",
                 parameters=self.parameters,
             )
         if len(images[0]) != 0 and self.model_kind not in VLM_MODELS:
@@ -220,7 +220,7 @@ class HuggingFaceModel(HuggingFaceModelBase, InferenceModel):
     ) -> dict[str, Any]:
         if self.is_defunct:
             log_error(
-                f"Cannot run inference on defunct model.",
+                "Cannot run inference on defunct model.",
                 parameters=self.parameters,
             )
         outputs, usages = self._generate(
@@ -268,11 +268,6 @@ def remove_from_model_store(model_name: str, verbose: bool = False) -> None:
         torch.cuda.empty_cache()
     elif verbose:
         log_warn(f"Model {model_name} not found in store. Cannot remove.")
-
-
-def clear_model_store() -> None:
-    for model_name in list(HUGGINGFACE_MODEL_MAPPING.keys()):
-        remove_from_model_store(model_name)
 
 
 def load_special_model(model, model_kind, model_kwargs):

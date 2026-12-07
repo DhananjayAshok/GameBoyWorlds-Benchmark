@@ -65,7 +65,42 @@ def complete_sprite(mask: np.ndarray) -> bool:
     rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
     if len(rows) == 0 or len(cols) == 0:
         return False
-    return bool(rows[0] <= 3 and rows[-1] >= 12 and cols[-1] - cols[0] + 1 >= 8 and mask.sum() >= 30)
+    return bool(
+        rows[0] <= 4
+        and rows[-1] >= 12
+        and rows[-1] - rows[0] + 1 >= 11
+        and cols[-1] - cols[0] + 1 >= 8
+        and mask.sum() >= 30
+    )
+
+
+def character_window_score(window: Optional[np.ndarray], level: int) -> int:
+    if window is None:
+        return 0
+    w = _screen(window)
+    if w.shape != (GRID_SKIP, GRID_SKIP):
+        return 0
+    mask = black_mask(w, level)
+    black = int(mask.sum())
+    if black < 50 or not complete_sprite(mask):
+        return 0
+    v_per = float((w[:8, :] == w[8:, :]).mean())
+    h_per = float((w[:, :8] == w[:, 8:]).mean())
+    if v_per >= 0.72 or h_per >= 0.80:
+        return 0
+    light_level = max(int(w.max()) - 15, 180)
+    int_white = int((w[2:14, 2:14] >= light_level).sum())
+    if int_white < 12:
+        int_white = int((w[2:14, 2:14] >= 168).sum())
+    int_black = int(mask[2:14, 2:14].sum())
+    top_black = int(mask[:8, 2:14].sum())
+    bot_black = int(mask[8:, 2:14].sum())
+    if int_white < 12 or int_black < 32 or top_black < 12 or bot_black < 12:
+        return 0
+    if float((mask == mask[:, ::-1]).mean()) < 0.56:
+        return 0
+    sym_core = int((mask[2:14, :] == mask[2:14, ::-1]).sum())
+    return int_black + min(int_white, 48) + sym_core // 4
 
 
 def sprite_like(frame: np.ndarray, cell: Cell, y_offset: int = 4) -> bool:
@@ -81,7 +116,10 @@ def sprite_like(frame: np.ndarray, cell: Cell, y_offset: int = 4) -> bool:
         return False
     head = (screen[top:y0, columns] <= level).any()
     clear_above = not (screen[top - 2:top, columns] <= level).any()
-    return bool(head and clear_above)
+    if head and clear_above:
+        return True
+    window = sprite_window(screen, cell, (0, 0), y_offset)
+    return character_window_score(window, level) > 0
 
 
 def tag_counts(identified: Dict[Tuple[int, int, str], Any], cell: Cell) -> Dict[str, int]:
@@ -93,9 +131,20 @@ def tag_counts(identified: Dict[Tuple[int, int, str], Any], cell: Cell) -> Dict[
     return counts
 
 
+def _has_top_half_npc_in_grass(identified: Dict[Tuple[int, int, str], Any], cell: Cell) -> bool:
+    tl = identified.get((cell[0], cell[1], "top_left"))
+    tr = identified.get((cell[0], cell[1], "top_right"))
+    if tl is None or tr is None or tl.tag != "npc" or tr.tag != "npc":
+        return False
+    return tag_counts(identified, cell).get("tall grass", 0) >= 1
+
+
 def find_npc_cells(identified: Dict[Tuple[int, int, str], Any], min_quarters: int = 3) -> List[Cell]:
     cells = sorted({(x, y) for (x, y, _) in identified if (x, y) != (0, 0)})
-    return [c for c in cells if tag_counts(identified, c).get("npc", 0) >= min_quarters]
+    return [
+        c for c in cells
+        if tag_counts(identified, c).get("npc", 0) >= min_quarters or _has_top_half_npc_in_grass(identified, c)
+    ]
 
 
 def scan_cells(identified: Dict[Tuple[int, int, str], Any], exclude: Sequence[Cell], min_quarters: int = 2) -> List[Cell]:
@@ -114,7 +163,15 @@ def full_window_ok(identified: Dict[Tuple[int, int, str], Any], cell: Cell) -> b
     counts = tag_counts(identified, cell)
     if counts.get("npc", 0) == 4:
         return True
-    return counts.get("npc", 0) >= 3 and (counts.get("ground", 0) + counts.get("ground decoration", 0)) >= 1
+    walkable = (counts.get("ground", 0) + counts.get("ground decoration", 0)
+                + counts.get("tall grass", 0) + counts.get("water", 0) + counts.get("unknown", 0))
+    if counts.get("npc", 0) >= 3 and walkable >= 1:
+        return True
+    tl = identified.get((cell[0], cell[1], "top_left"))
+    tr = identified.get((cell[0], cell[1], "top_right"))
+    if counts.get("npc", 0) >= 3 and tl is not None and tr is not None and tl.tag == "npc" and tr.tag == "npc":
+        return True
+    return counts.get("npc", 0) == 2 and counts.get("tall grass", 0) == 2 and _has_top_half_npc_in_grass(identified, cell)
 
 
 def scan_for_views(frame: np.ndarray, keys: np.ndarray, cells: Sequence[Cell], level: int, scan_range: int = 8,

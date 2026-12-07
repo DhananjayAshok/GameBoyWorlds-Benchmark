@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Optional
 
 from utils.fundamental import depathify
 from utils.log_handling import log_error
@@ -33,8 +32,6 @@ ALL_TRAJECTORIES_FILENAME = "all_trajectories.csv"
 SUCCESS_TRAJECTORIES_STEM = "success_trajectories"
 WORLD_MODEL_FILENAME = "world_model.pt"
 OBSERVATION_ENCODER_FILENAME = "observation_encoder.pt"
-
-REPORT_FILENAME = "report.pkl.gz"
 
 # Must match execution.registry.AVAILABLE_SUPERVISORS.
 BENCHMARK_SUPERVISORS = (
@@ -66,19 +63,6 @@ def normalise_source(source: str, parameters=None) -> str:
         return source
     log_error(f"Unknown source '{source}'. Choose from {list(SOURCES)} (or 'zeroshot').",
               parameters)
-
-
-def source_label(artifact_dir: str) -> str:
-    parts = os.path.normpath(artifact_dir).split(os.sep)
-    if len(parts) >= 3 and parts[-3] == 'curiosity':
-        return 'curiosity'
-    stem = parts[-2] if len(parts) >= 2 else os.path.basename(artifact_dir)
-    if stem.endswith('_attempts'):
-        stem = stem[: -len('_attempts')]
-        stem = stem.rsplit('_', 1)[0]
-    if stem.startswith('zeroshot_tasks'):
-        return 'zeroshot'
-    return stem or 'unknown'
 
 
 def require(path: str, kind: str, parameters=None, game: Optional[str] = None) -> str:
@@ -126,19 +110,9 @@ def world_model_dir(parameters=None, *, game: str, run_name: str) -> str:
     return os.path.join(storage, "curiosity_buffers", "world_model", game, run_name)
 
 
-def world_model_file(parameters=None, *, game: str, run_name: str) -> str:
-    return os.path.join(world_model_dir(parameters, game=game, run_name=run_name),
-                        WORLD_MODEL_FILENAME)
-
-
 def observation_embedder_dir(parameters=None, *, game: str, run_name: str) -> str:
     _, storage, _ = _roots(parameters)
     return os.path.join(storage, "observation_embedders", game, run_name)
-
-
-def observation_embedder_file(parameters=None, *, game: str, run_name: str) -> str:
-    return os.path.join(observation_embedder_dir(parameters, game=game, run_name=run_name),
-                        OBSERVATION_ENCODER_FILENAME)
 
 
 def proposed_tasks_dir(parameters=None, *, game: str, model_name: str) -> str:
@@ -183,16 +157,6 @@ def all_trajectories_csv(parameters=None, *, game: str, model_name: str, executo
                                      executor=executor, controller_variant=controller_variant), ALL_TRAJECTORIES_FILENAME)
 
 
-def success_trajectories_json(parameters=None, *, game: str, model_name: str,
-                              executor: str, controller_variant: str) -> str:
-    return f"{success_trajectories_stem(parameters, game=game, model_name=model_name, executor=executor, controller_variant=controller_variant)}.json"
-
-
-def success_trajectories_pkl(parameters=None, *, game: str, model_name: str,
-                             executor: str, controller_variant: str) -> str:
-    return f"{success_trajectories_stem(parameters, game=game, model_name=model_name, executor=executor, controller_variant=controller_variant)}.pkl"
-
-
 def success_trajectories_stem(parameters=None, *, game: str, model_name: str,
                               executor: str, controller_variant: str) -> str:
     return os.path.join(attempts_dir(parameters, game=game, model_name=model_name,
@@ -220,18 +184,6 @@ def source_info_dir(parameters=None, *, game: str, model_name: str, run_name: st
                          executor=executor, controller_variant=controller_variant, source=source))
 
 
-def info_dir(parameters=None, *, game: str, model_name: str, run_name: str,
-             executor: str, controller_variant: str) -> str:
-    return source_info_dir(parameters, game=game, model_name=model_name, run_name=run_name,
-                           executor=executor, controller_variant=controller_variant, source="attempt")
-
-
-def curiosity_info_dir(parameters=None, *, game: str, model_name: str, run_name: str,
-                       executor: str, controller_variant: str) -> str:
-    return source_info_dir(parameters, game=game, model_name=model_name, run_name=run_name,
-                           executor=executor, controller_variant=controller_variant, source="curiosity")
-
-
 def info_doc(parameters=None, *, game: str, model_name: str, run_name: str, executor: str, controller_variant: str,
              source: str = "attempt") -> str:
     return os.path.join(source_info_dir(parameters, game=game, model_name=model_name,
@@ -250,14 +202,6 @@ def parametric_doc(parameters=None, *, game: str, model_name: str) -> str:
     _, storage, _ = _roots(parameters)
     return os.path.join(storage, "parametric_docs", game, model_save_name(model_name),
                         INFO_DOC_FILENAME)
-
-
-def tile_recognizer_file(parameters=None, *, game: str, name: str) -> str:
-    parameters, storage, _ = _roots(parameters)
-    segment = depathify(name)
-    if not segment:
-        log_error(f"Tile recognizer name {name!r} has no usable characters for a file name.", parameters)
-    return os.path.join(storage, "playthrough_artifacts", game, "perception", "tile_recognizer", segment + ".pkl")
 
 
 # The on-disk segment is deliberately "strategist", not "playthrough": existing trees are filed under it.
@@ -311,12 +255,6 @@ def benchmark_stem(*, supervisor: str, executor: str, controller_variant: str, m
     extra = _extra_part(extra_name)
     base = f"{supervisor}_{executor}_{controller_variant}_{model}{extra}"
     return f"{base}_first{n_tasks}" if n_tasks is not None else base
-
-
-def benchmark_session_name(*, supervisor: str, executor: str, controller_variant: str,
-                           model: str, extra_name: Optional[str] = None) -> str:
-    return (f"benchmark_{supervisor}_{executor}_{controller_variant}_{model}"
-            f"{_extra_part(extra_name)}")
 
 
 def benchmark_csv(parameters=None, *, game: str, supervisor: str, executor: str,
@@ -396,164 +334,6 @@ def debug_frames_dir(parameters=None, *, game: str, stage: str, sub: tuple = ())
     return path
 
 
-def executor_frames_dir(parameters=None, *, game: str, executor: str,
-                        model: Optional[str], task: str) -> str:
-    from utils.fundamental import depathify
-    _, storage, _ = _roots(parameters)
-    task_str = depathify(task)
-    if not task_str:
-        log_error(
-            f"Cannot derive an image directory from task {task!r}: it contains no word "
-            "characters.", parameters)
-    stem = f"{executor}_{model_save_name(model) if model else 'unknown_model'}"
-    return os.path.join(storage, "tmp", "executor_frames", game, stem, task_str)
-
-
 def api_image_cache_dir(parameters=None, *, unique_id: str) -> str:
     parameters, storage, _ = _roots(parameters)
     return os.path.join(storage, "tmp", "api_image_cache", unique_id)
-
-
-def trajectory_render_dir(parameters=None, *, name: str, group: Optional[int] = None) -> str:
-    parameters, storage, _ = _roots(parameters)
-    path = os.path.join(storage, "tmp", "trajectories", name)
-    return path if group is None else os.path.join(path, f"group_{group}")
-
-
-@dataclass
-class Paths:
-    parameters: Optional[dict] = None
-    game: Optional[str] = None
-    run_name: str = "my_run"
-    executor: str = "single_actions"
-    controller_variant: str = "low_level"
-    extra_name: Optional[str] = None
-    model_name: Optional[str] = None
-    output_dir: Optional[str] = None
-    mode: str = "both"
-    storage_dir: str = field(init=False)
-    results_dir: str = field(init=False)
-
-    def __post_init__(self):
-        self.parameters = load_parameters(self.parameters)
-        self.storage_dir = self.parameters["storage_dir"]
-        self.results_dir = self.parameters["results_dir"]
-
-    @property
-    def _model(self) -> str:
-        if self.model_name is None:
-            log_error("model_name is required for this command but was not provided.",
-                      self.parameters)
-        return self.model_name
-
-    @property
-    def model_save_name(self) -> str:
-        return model_save_name(self._model)
-
-    @property
-    def finetuned_model_name(self) -> str:
-        return finetuned_model_name(model_name=self._model, game=self.game,
-                                    run_name=self.run_name, mode=self.mode)
-
-    def require(self, path: str, kind: str) -> str:
-        return require(path, kind, self.parameters, self.game)
-
-    def grouped_dir(self) -> str:
-        return grouped_dir(self.parameters, game=self.game, run_name=self.run_name)
-
-    def grouped_file(self, init_state: str) -> str:
-        return grouped_file(self.parameters, game=self.game, run_name=self.run_name,
-                            init_state=init_state)
-
-    def init_states(self) -> list[str]:
-        return init_states(self.parameters, game=self.game, run_name=self.run_name)
-
-    def proposed_tasks_dir(self) -> str:
-        return proposed_tasks_dir(self.parameters, game=self.game, model_name=self._model)
-
-    def curiosity_annotation(self) -> str:
-        return curiosity_annotation(self.parameters, game=self.game, model_name=self._model,
-                                    run_name=self.run_name)
-
-    def zeroshot_dir(self) -> str:
-        return zeroshot_dir(self.parameters, game=self.game, model_name=self._model)
-
-    def tasks_file(self) -> str:
-        return tasks_file(self.parameters, game=self.game, model_name=self._model)
-
-    def attempts_dir(self) -> str:
-        return attempts_dir(self.parameters, game=self.game, model_name=self._model,
-                            executor=self.executor, controller_variant=self.controller_variant)
-
-    def all_trajectories_csv(self) -> str:
-        return all_trajectories_csv(self.parameters, game=self.game, model_name=self._model,
-                                    executor=self.executor, controller_variant=self.controller_variant)
-
-    def success_trajectories_json(self) -> str:
-        return success_trajectories_json(self.parameters, game=self.game,
-                                         model_name=self._model, executor=self.executor,
-                                         controller_variant=self.controller_variant)
-
-    def success_trajectories_pkl(self) -> str:
-        return success_trajectories_pkl(self.parameters, game=self.game,
-                                        model_name=self._model, executor=self.executor,
-                                        controller_variant=self.controller_variant)
-
-    def _info_kwargs(self) -> dict[str, Any]:
-        return dict(game=self.game, model_name=self._model, run_name=self.run_name,
-                    executor=self.executor, controller_variant=self.controller_variant)
-
-    def info_source_stem(self, source: str) -> str:
-        return info_source_stem(self.parameters, source=source, **self._info_kwargs())
-
-    def info_dir(self) -> str:
-        return info_dir(self.parameters, **self._info_kwargs())
-
-    def curiosity_info_dir(self) -> str:
-        return curiosity_info_dir(self.parameters, **self._info_kwargs())
-
-    def source_info_dir(self, source: str) -> str:
-        return source_info_dir(self.parameters, source=source, **self._info_kwargs())
-
-    def info_doc(self, source: str = "attempt") -> str:
-        return info_doc(self.parameters, source=source, **self._info_kwargs())
-
-    def insights_jsonl(self, source: str = "attempt") -> str:
-        return insights_jsonl(self.parameters, source=source, **self._info_kwargs())
-
-    def parametric_doc(self) -> str:
-        return parametric_doc(self.parameters, game=self.game, model_name=self._model)
-
-    def tile_recognizer_file(self, name: str) -> str:
-        return tile_recognizer_file(self.parameters, game=self.game, name=name)
-
-    def playthrough_dir(self, name: str) -> str:
-        return playthrough_dir(self.parameters, game=self.game, name=name)
-
-    def benchmark_csv(self, bench_game: str, model: str, supervisor: str,
-                      n_tasks: Optional[int] = None, create: bool = False) -> str:
-        return benchmark_csv(self.parameters, game=bench_game, supervisor=supervisor,
-                             executor=self.executor,
-                             controller_variant=self.controller_variant,
-                             model=model, extra_name=self.extra_name, n_tasks=n_tasks,
-                             create=create)
-
-    def benchmark_series_csv(self) -> str:
-        return benchmark_series_csv(self.parameters, game=self.game)
-
-    def gameboy_worlds_storage(self) -> str:
-        return gameboy_worlds_storage()
-
-    def sessions_dir(self, game: Optional[str] = None) -> str:
-        return sessions_dir(game=game or self.game)
-
-    def model_checkpoint_dir(self) -> str:
-        return model_checkpoint_dir(self.parameters, game=self.game, run_name=self.run_name,
-                                    mode=self.mode, model_name=self._model)
-
-    def debug_dir(self, stage: str, *sub: str) -> str:
-        return debug_dir(self.parameters, game=self.game, stage=stage, sub=sub,
-                         output_dir=self.output_dir)
-
-    def debug_frames_dir(self, stage: str, *sub: str) -> str:
-        return debug_frames_dir(self.parameters, game=self.game, stage=stage, sub=sub)

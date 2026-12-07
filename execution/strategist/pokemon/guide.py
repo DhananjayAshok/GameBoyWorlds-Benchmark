@@ -45,6 +45,7 @@ class GuideEvent:
     place: str
     rules: Tuple[int, ...]
     segment: Optional[int] = None
+    completed_goal: bool = False
 
     @property
     def text(self) -> str:
@@ -90,22 +91,90 @@ class StrategyGuide(StrategistArtifact):
     def rules_for(self, trigger: str) -> List[GuideRule]:
         return [r for r in self.rules if r.trigger == trigger]
 
-    def times_fired(self, rule_id: int) -> int:
-        return sum(rule_id in event.rules for event in self.events)
-
     def missing_seeds(self, seeds: Sequence[Dict[str, str]]) -> List[Dict[str, str]]:
         have = {(r.trigger, r.text) for r in self.rules + self.removed if r.source == "seed"}
         return [s for s in seeds if (s["trigger"], s["rule"].strip()) not in have]
 
-    def active_event(self, gmap: GlobalMap, episode: int) -> Optional[GuideEvent]:
+    def sync_seeds(self, seeds: Sequence[Dict[str, str]], episode: int) -> None:
+        seed_rules = [r for r in self.rules if r.source == "seed"]
+        if len(seed_rules) == len(seeds) and all(r.trigger == s["trigger"] for r, s in zip(seed_rules, seeds)):
+            for r, s in zip(seed_rules, seeds):
+                text = s["rule"].strip()
+                if r.text != text:
+                    self.edit_rule(r.id, text, episode, episode_number=episode)
+            return
+        for seed in self.missing_seeds(seeds):
+            self.add_rule(seed["trigger"], seed["rule"], "seed", episode, episode_number=episode)
+
+    def _is_event_active(
+        self,
+        event: GuideEvent,
+        gmap: GlobalMap,
+        episode: int,
+        goal_completed_since_entry: bool = False,
+        party_needs_town_heal: bool = True,
+    ) -> bool:
+        if episode - event.episode >= ACTIVE_EPISODES:
+            return False
+        here = gmap.resolve(gmap.segment, (0, 0))[0]
+        if event.segment is not None and gmap.resolve(event.segment, (0, 0))[0] != here:
+            return False
+        if event.trigger == ENTERED_BUILDING and (
+            getattr(event, "completed_goal", False) or goal_completed_since_entry
+        ):
+            return False
+        if event.trigger == NEW_TOWN:
+            if not party_needs_town_heal:
+                return False
+            if gmap.info(here).kind == BUILDING:
+                return False
+        return True
+
+    def active_events(
+        self,
+        gmap: GlobalMap,
+        episode: int,
+        goal_completed_since_entry: bool = False,
+        party_needs_town_heal: bool = True,
+    ) -> List[GuideEvent]:
         if not self.events:
-            return None
+            return []
+        out: List[GuideEvent] = []
+        last_ev = self.events[-1]
+        if self._is_event_active(
+            last_ev,
+            gmap,
+            episode,
+            goal_completed_since_entry=goal_completed_since_entry,
+            party_needs_town_heal=party_needs_town_heal,
+        ):
+            out.append(last_ev)
+        if not any(e.trigger == NEW_TOWN for e in out) and party_needs_town_heal:
+            for ev in reversed(self.events[:-1]):
+                if ev.trigger == NEW_TOWN:
+                    if self._is_event_active(
+                        ev,
+                        gmap,
+                        episode,
+                        goal_completed_since_entry=goal_completed_since_entry,
+                        party_needs_town_heal=party_needs_town_heal,
+                    ):
+                        out.insert(0, ev)
+                    break
+        return out
+
+    @update
+    def mark_goal_completed(self, gmap: GlobalMap) -> bool:
+        if not self.events:
+            return False
         event = self.events[-1]
         here = gmap.resolve(gmap.segment, (0, 0))[0]
-        if episode - event.episode >= ACTIVE_EPISODES or (
-                event.segment is not None and gmap.resolve(event.segment, (0, 0))[0] != here):
-            return None
-        return event
+        if (event.trigger == ENTERED_BUILDING
+                and (event.segment is None or gmap.resolve(event.segment, (0, 0))[0] == here)
+                and not getattr(event, "completed_goal", False)):
+            event.completed_goal = True
+            return True
+        return False
 
     @update
     def add_rule(self, trigger: str, text: str, source: str, episode: int) -> GuideRule:
@@ -142,31 +211,76 @@ class StrategyGuide(StrategistArtifact):
         }
 
 
-def guide_block(guide: StrategyGuide, gmap: GlobalMap, episode: int) -> str:
-    event = guide.active_event(gmap, episode)
-    if event is None or not guide.rules_for(event.trigger):
-        return ""
-    lines = [f"\nYour strategy guide: the player {event.trigger} ({event.place}) in episode "
-             f"{event.episode}, so these rules of yours apply. Follow them unless the goal clearly needs "
-             f"something else first:"]
-    lines += [f"- {r.text}" for r in guide.rules_for(event.trigger)]
-    return "\n".join(lines) + "\n"
+def guide_block(guide: StrategyGuide, gmap: GlobalMap, episode: int,
+                goal_completed_since_entry: bool = False,
+                party_needs_town_heal: bool = True) -> str:
+    events = guide.active_events(
+        gmap,
+        episode,
+        goal_completed_since_entry=goal_completed_since_entry,
+        party_needs_town_heal=party_needs_town_heal,
+    )
+    blocks: List[str] = []
+    for event in events:
+        rules = guide.rules_for(event.trigger)
+        if not rules:
+            continue
+        lines = [
+            f"\nYour strategy guide: the player {event.trigger} ({event.place}) in episode "
+            f"{event.episode}, so these rules of yours apply. Follow them only if your current goal does not "
+            f"already give a clear next step or require leaving this building:"
+        ]
+        lines += [f"- {r.text}" for r in rules]
+        blocks.append("\n".join(lines))
+    return ("\n".join(blocks) + "\n") if blocks else ""
 
 
 def record_events(guide: StrategyGuide, gmap: GlobalMap, warps: Sequence[Tuple], episode: int,
-                  parameters: Optional[dict] = None) -> List[GuideEvent]:
+                  parameters: Optional[dict] = None,
+                  episode_status: Optional[str] = None,
+                  step_from: int = 0) -> List[GuideEvent]:
     events = []
-    for _, source, _, destination, _ in warps:
-        source, destination = gmap.resolve(source, (0, 0))[0], gmap.resolve(destination, (0, 0))[0]
+    for _, source, source_pos, destination, dest_pos in warps:
+        source, s_pos = gmap.resolve(source, source_pos)
+        destination, d_pos = gmap.resolve(destination, dest_pos)
         trigger = door_trigger(gmap, source, destination)
         if trigger is None:
             continue
-        event = GuideEvent(episode, trigger, gmap.place_label(source), gmap.place_label(destination),
+        event = GuideEvent(episode, trigger, gmap.place_label(source, s_pos), gmap.place_label(destination, d_pos),
                            tuple(r.id for r in guide.rules_for(trigger)), destination)
         guide.record_event(event, episode_number=episode)
         events.append(event)
         log_info(f"Strategy guide: the player {trigger} ({event.place}); {len(event.rules)} rule(s) apply.",
                  parameters)
+    if episode_status == "lost_battle" and gmap.current:
+        dest_seg = gmap.resolve(gmap.segment, (0, 0))[0]
+        defeat_seg: Optional[int] = None
+        for d in reversed(getattr(gmap, "defeats", ())):
+            if int(d.get("step", 0)) >= step_from:
+                defeat_seg = gmap.resolve(d["segment"], (0, 0))[0]
+                break
+        if defeat_seg is None and getattr(gmap, "defeats", ()):
+            defeat_seg = gmap.resolve(gmap.defeats[-1]["segment"], (0, 0))[0]
+        if defeat_seg is not None and defeat_seg != dest_seg:
+            trigger = door_trigger(gmap, defeat_seg, dest_seg)
+            if trigger == EXITED_BUILDING and (
+                not events or events[-1].trigger != EXITED_BUILDING or events[-1].segment != dest_seg
+            ):
+                event = GuideEvent(
+                    episode,
+                    trigger,
+                    gmap.place_label(defeat_seg),
+                    gmap.place_label(dest_seg),
+                    tuple(r.id for r in guide.rules_for(trigger)),
+                    dest_seg,
+                )
+                guide.record_event(event, episode_number=episode)
+                events.append(event)
+                log_info(
+                    f"Strategy guide: the player {trigger} ({event.place}) after blacking out; "
+                    f"{len(event.rules)} rule(s) apply.",
+                    parameters,
+                )
     return events
 
 
@@ -204,15 +318,20 @@ def _parse_reflection(guide: StrategyGuide):
         if len(wrong) != 1 or not wrong[0].strip():
             return None, "There must be exactly one `Wrong:` line saying what went wrong."
         plan = field_values(output, "Plan")
-        if len(plan) != 1:
-            return None, "There must be exactly one `Plan:` line: CONTINUE, or PREPARE | <subgoal>."
-        parts = [p.strip() for p in plan[0].split("|", 1)]
-        if parts[0].upper().rstrip(".") == "CONTINUE":
+        if not plan:
+            return None, "There must be at least one `Plan:` line: CONTINUE, or PREPARE | <subgoal>."
+        prepares: List[str] = []
+        if len(plan) == 1 and plan[0].split("|", 1)[0].strip().upper().rstrip(".") == "CONTINUE":
             prepare = None
-        elif parts[0].upper() == "PREPARE" and len(parts) == 2 and parts[1]:
-            prepare = parts[1]
         else:
-            return None, f"`Plan:` must be CONTINUE, or PREPARE | <subgoal>. Got: {plan[0]!r}"
+            for item in plan:
+                parts = [p.strip() for p in item.split("|", 1)]
+                if parts[0].upper() == "PREPARE" and len(parts) == 2 and parts[1]:
+                    if parts[1].lower() not in (seen.lower() for seen in prepares):
+                        prepares.append(parts[1])
+                else:
+                    return None, f"`Plan:` must be CONTINUE, or PREPARE | <subgoal>. Got: {item!r}"
+            prepare = prepares[0] if prepares else None
         back = field_values(output, "Return")
         if len(back) != 1 or back[0].strip().upper().rstrip(".") not in ("YES", "NO"):
             return None, "There must be exactly one `Return:` line, YES or NO."
@@ -223,18 +342,21 @@ def _parse_reflection(guide: StrategyGuide):
         if len(guide.rules_for(BATTLE)) + adds > MAX_BATTLE_TIPS:
             return None, (f"You may keep at most {MAX_BATTLE_TIPS} battle tips; remove or rewrite one of yours "
                           f"instead of adding.")
-        return {"wrong": wrong[0].strip(), "changes": changes, "prepare": prepare,
+        return {"wrong": wrong[0].strip(), "changes": changes, "prepare": prepare, "prepares": prepares,
                 "return": back[0].strip().upper().startswith("YES")}, None
     return parse
 
 
 def reflect_on_defeat(guide: StrategyGuide, task: str, goal: str, where: str, digest: str, battle: str,
                       images: List[Any], vlm_call, game: str, episode: int,
-                      parameters: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+                      parameters: Optional[dict] = None,
+                      party_block: str = "",
+                      knowledge_block: str = "") -> Optional[Dict[str, Any]]:
     # Not every defeat has battle frames, and the inference layer rejects images=[], so the key is left out.
     frames = (DEFEAT_FRAMES_LINE if images else DEFEAT_NO_FRAMES_LINE)
     prompt = (P.DEFEAT_REFLECTION_PROMPT.replace("[GAME]", game).replace("[TASK]", task).replace("[GOAL]", goal)
               .replace("[WHERE]", where).replace("[DIGEST]", digest).replace("[BATTLE]", battle)
+              .replace("[PARTY_BLOCK]", party_block).replace("[KNOWLEDGE_BLOCK]", knowledge_block)
               .replace("[FRAMES]", frames)
               .replace("[TIPS]", _rules_text(guide, (BATTLE,))).replace("[MAX_CHANGES]", str(MAX_CHANGES))
               .replace("[MAX_TIPS]", str(MAX_BATTLE_TIPS)))

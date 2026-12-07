@@ -2,22 +2,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-import numpy as np
-
-from execution.perception.pokemon.grid import GRID_SKIP
-from execution.strategist.pokemon.global_map import (DIRECTIONS, LEGEND, OCCUPIED, SCREEN_UNIT, GlobalMap, MapCell,
-                                                     ascii_window, door_lines, glyph, render_segment, sector,
-                                                     segment_bounds)
+from execution.strategist.pokemon.global_map import (LEGEND, OCCUPIED, GlobalMap, MapCell,
+                                                     ascii_window, door_lines, glyph, sector)
 
 Cell = Tuple[int, int]
 
-# BGR.
-NPC_COLOUR = (0, 255, 255)
-POKEMON_COLOUR = (255, 200, 120)
-STALE_COLOUR = (160, 160, 160)
-MAYBE_COLOUR = (255, 0, 255)
-# Text size per unit of scale.
-LABEL_FONT = 0.33
 PEOPLE_LEGEND = (LEGEND.replace("n person", "o maybe a person, not confirmed (listed if never seen whole)")
                  + "   1-9 a person (listed under the map)   + a person who may have moved")
 MAX_PEOPLE_LINES = 8
@@ -35,144 +24,10 @@ WHERE_NOTES = {
 MAP_HEADER = "MAP OF EVERYTHING YOU HAVE SEEN IN THIS AREA (north is up, one character per step):"
 
 
-def _label(canvas: np.ndarray, text: str, x: int, y: int, colour, scale: int) -> None:
-    import cv2
-
-    font = LABEL_FONT * scale
-    (w, h), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font, 1)
-    x = max(0, min(x, canvas.shape[1] - w - 2))
-    y = max(h + 2, min(y, canvas.shape[0] - 1))
-    cv2.rectangle(canvas, (x, y - h - 2), (x + w + 1, y + 1), (0, 0, 0), -1)
-    cv2.putText(canvas, text, (x + 1, y - 1), cv2.FONT_HERSHEY_SIMPLEX, font, colour, 1, cv2.LINE_AA)
-
-
-def _dashed_box(canvas: np.ndarray, a: Cell, b: Cell, colour, dash: int, width: int = 1) -> None:
-    import cv2
-
-    (x0, y0), (x1, y1) = a, b
-    for x in range(x0, x1 + 1, 2 * dash):
-        cv2.line(canvas, (x, y0), (min(x + dash - 1, x1), y0), colour, width)
-        cv2.line(canvas, (x, y1), (min(x + dash - 1, x1), y1), colour, width)
-    for y in range(y0, y1 + 1, 2 * dash):
-        cv2.line(canvas, (x0, y), (x0, min(y + dash - 1, y1)), colour, width)
-        cv2.line(canvas, (x1, y), (x1, min(y + dash - 1, y1)), colour, width)
-
-
-def _wrap(text: str, width: int, font: float) -> List[str]:
-    import cv2
-
-    lines, line = [], ""
-    for word in text.split(" "):
-        trial = f"{line} {word}" if line else word
-        if line and cv2.getTextSize(trial, cv2.FONT_HERSHEY_SIMPLEX, font, 1)[0][0] > width:
-            lines.append(line)
-            line = "    " + word
-        else:
-            line = trial
-    return lines + [line]
-
-
-def person_tag(mark: Any) -> str:
-    return f"{'K' if mark.kind == 'pokemon' else 'P'}{mark.number}{'?' if mark.stale else ''}"
-
-
-def people_legend(marks: Iterable[Any]) -> List[str]:
-    out = []
-    for m in marks:
-        talked = {"yes": f"talked to x{m.times_talked}" + (" (same words)" if m.same_words else ""),
-                  "probably": f"probably talked to x{m.times_talked}", "no": "not talked to"}[m.talked]
-        bits = [talked, f"faces {m.facing}" if m.facing else "", f"last seen ep {m.last_seen[0]}",
-                "may have moved" if m.stale else "", f"seen on {len(m.earlier) + 1}+ squares" if m.earlier else ""]
-        out.append(f"{person_tag(m)} {m.name}: " + ", ".join(b for b in bits if b))
-    return out
-
-
-def _colour(m: Any):
-    return STALE_COLOUR if m.stale else POKEMON_COLOUR if m.kind == "pokemon" else NPC_COLOUR
-
-
-def render_with_people(gmap: GlobalMap, segment: Optional[int] = None, people: Iterable[Any] = (),
-                       maybe: Iterable[Cell] = (), scale: int = 1, legend: bool = False,
-                       **render_kwargs: Any) -> Optional[np.ndarray]:
-    import cv2
-
-    canvas = render_segment(gmap, segment, **render_kwargs)
-    if canvas is None:
-        return None
-    si = gmap.segment if segment is None else segment
-    x0, x1, y0, y1 = render_kwargs.get("bounds") or segment_bounds(gmap, si)
-    if scale != 1:
-        canvas = cv2.resize(canvas, (canvas.shape[1] * scale, canvas.shape[0] * scale),
-                            interpolation=cv2.INTER_NEAREST)
-    size = GRID_SKIP * scale
-
-    def inside(g):
-        return x0 <= g[0] <= x1 and y0 <= g[1] <= y1
-    def box(g):
-        return (g[0] - x0) * size, (y1 - g[1]) * size
-    def outline(g, colour, width, inset=0):
-        px, py = box(g)
-        cv2.rectangle(canvas, (px + inset, py + inset), (px + size - 1 - inset, py + size - 1 - inset), colour, width)
-    def centre(g):
-        return box(g)[0] + size // 2, box(g)[1] + size // 2
-
-    for g in maybe:
-        if inside(g):
-            gx, gy = box(g)
-            cv2.circle(canvas, (gx + size // 2, gy + size // 2), size // 2, MAYBE_COLOUR, 1)
-            _label(canvas, "?", gx + size // 2, gy + 2 * scale + 6, MAYBE_COLOUR, scale)
-    people = list(people)
-    for m in people:
-        colour = _colour(m)
-        for k, g in enumerate(m.earlier):
-            if inside(g):
-                faded = canvas.copy()
-                cv2.circle(faded, centre(g), max(2, size // 6), colour, -1)
-                cv2.addWeighted(faded, (0.5, 0.3, 0.15)[min(k, 2)], canvas, 1 - (0.5, 0.3, 0.15)[min(k, 2)], 0, canvas)
-        if m.earlier and inside(m.earlier[0]) and inside(m.square):
-            cv2.line(canvas, centre(m.earlier[0]), centre(m.square), colour, 1, cv2.LINE_4)
-        if m.spread is not None:
-            (ax, ay), (bx, by) = box((m.spread[0], m.spread[3])), box((m.spread[2], m.spread[1]))
-            _dashed_box(canvas, (ax, ay), (bx + size - 1, by + size - 1), colour, 2 * scale)
-        if not inside(m.square):
-            continue
-        px, py = box(m.square)
-        inset = scale
-        if m.talked == "yes":
-            outline(m.square, colour, 2, inset)
-        elif m.talked == "probably":
-            outline(m.square, colour, 1, inset)
-        else:
-            _dashed_box(canvas, (px + inset, py + inset), (px + size - 1 - inset, py + size - 1 - inset), colour,
-                        2 * scale, scale)
-        if m.facing in DIRECTIONS:
-            fx, fy = SCREEN_UNIT[m.facing]
-            cx, cy, r = px + size // 2, py + size // 2, size // 2
-            tip = (cx + fx * (r + 2 * scale), cy + fy * (r + 2 * scale))
-            side = (fy * 3 * scale, fx * 3 * scale)
-            base = (cx + fx * (r - 2 * scale), cy + fy * (r - 2 * scale))
-            pts = np.array([tip, (base[0] + side[0], base[1] + side[1]), (base[0] - side[0], base[1] - side[1])],
-                           np.int32)
-            cv2.fillPoly(canvas, [pts], colour)
-        above = py - 1 if py >= size // 2 else py + size + size // 2
-        _label(canvas, person_tag(m), px, above, colour, scale)
-    if legend and people:
-        rows = []
-        for m, text in zip(people, people_legend(people)):
-            rows += [(line, _colour(m)) for line in _wrap(text, canvas.shape[1] - 8, LABEL_FONT * scale)]
-        line_h = 14 * scale
-        strip = np.zeros((line_h * len(rows) + 6, canvas.shape[1], 3), np.uint8)
-        for i, (text, colour) in enumerate(rows):
-            cv2.putText(strip, text, (4, line_h * (i + 1)), cv2.FONT_HERSHEY_SIMPLEX, LABEL_FONT * scale, colour, 1,
-                        cv2.LINE_AA)
-        canvas = np.vstack([canvas, strip])
-    return canvas
-
-
-def people_glyph(c: Optional[MapCell]) -> str:
+def people_glyph(c: Optional[MapCell], visited: bool = False) -> str:
     if c is not None and c.kind == OCCUPIED:
         return "#" if "obstacle" in set(c.tags) else "o"
-    return glyph(c)
+    return glyph(c, visited=visited)
 
 
 def people_marks(gmap: GlobalMap, people: Iterable[Any]) -> Tuple[List[Any], Dict[Cell, str]]:
@@ -185,11 +40,18 @@ def people_marks(gmap: GlobalMap, people: Iterable[Any]) -> Tuple[List[Any], Dic
 
 
 def people_window(gmap: GlobalMap, grid: Dict[Cell, str], rx: int = 12, ry: int = 7) -> str:
+    from execution.strategist.pokemon.global_map.text import window_bounds
+
     seg, (px, py) = gmap.current, gmap.pos
+    visits = gmap.visits[gmap.segment] if 0 <= gmap.segment < len(gmap.visits) else {}
+    x0, x1, y0, y1 = window_bounds(gmap, rx, ry)
     rows = []
-    for y in range(py + ry, py - ry - 1, -1):
-        rows.append("".join("@" if (x, y) == (px, py) else grid.get((x, y)) or people_glyph(seg.get((x, y)))
-                            for x in range(px - rx, px + rx + 1)))
+    for y in range(y1, y0 - 1, -1):
+        rows.append("".join(
+            "@" if (x, y) == (px, py)
+            else grid.get((x, y)) or people_glyph(seg.get((x, y)), visited=visits.get((x, y), 0) > 0)
+            for x in range(x0, x1 + 1)
+        ))
     return "\n".join(rows)
 
 
@@ -227,8 +89,42 @@ def people_lines(gmap: GlobalMap, ordered: List[Any], where: str = "here", maybe
     if len(ordered) > MAX_PEOPLE_LINES:
         lines.append(f"...and {len(ordered) - MAX_PEOPLE_LINES} more.")
     lines += maybe_lines(gmap, maybe)
-    lines.append(f"Not yet talked to here: {sum(m.talked == 'no' for m in ordered) + len(maybe)} of "
-                 f"{len(ordered) + len(maybe)}.")
+    untalked_n = sum(m.talked == "no" for m in ordered) + len(maybe)
+    total_n = len(ordered) + len(maybe)
+    lines.append(f"Not yet talked to here: {untalked_n} of {total_n}.")
+    if where == "here" and untalked_n > 0 and gmap.info(gmap.segment).kind not in ("outdoors", "cave"):
+        doors_here = gmap.reachable_door_list()
+        unentered_here = sum(d.get("leads_to") is None for d in doors_here)
+        edge_here = len(gmap.frontier())
+        talked_n = sum(m.talked != "no" for m in ordered)
+        is_compact_here = (
+            gmap.is_compact_enclosed_room(gmap.segment)
+            if hasattr(gmap, "is_compact_enclosed_room")
+            else (edge_here <= 10)
+        )
+        if unentered_here == 0 and len(doors_here) <= 1 and talked_n == 0:
+            if is_compact_here and untalked_n <= 2 and edge_here <= 12:
+                lines.append(
+                    f"Important: You have not spoken to anyone in this room yet ({untalked_n} untalked-to "
+                    f"{'person' if untalked_n == 1 else 'people'} here). Before exiting through any doorway/stairs, "
+                    f"talk to the untalked-to {'person' if untalked_n == 1 else 'people'} or counter clerk inside first, "
+                    f"and then exit through the outgoing doorway (if a second doorway is revealed in the room, such as in a "
+                    f"gatehouse) or back out the entrance mat/door in the same task."
+                )
+            else:
+                lines.append(
+                    f"Important: You have not spoken to anyone in this room yet ({untalked_n} untalked-to "
+                    f"{'person' if untalked_n == 1 else 'people'} here). Before exiting through the doorway/stairs, "
+                    f"talk to the untalked-to {'person' if untalked_n == 1 else 'people'} or counter clerk inside first "
+                    f"(and do not combine talking to people inside with exiting the building in the same task)."
+                )
+        elif (is_compact_here or edge_here == 0) and unentered_here == 1 and len(doors_here) == 2 and untalked_n <= 2 and edge_here <= 10:
+            lines.append(
+                f"Important: There {'is' if untalked_n == 1 else 'are'} {untalked_n} untalked-to "
+                f"{'person' if untalked_n == 1 else 'people'} and 1 unentered outgoing doorway in this small room/gatehouse. "
+                f"Task the player with talking to the untalked-to {'person' if untalked_n == 1 else 'people'} or counter clerk "
+                f"inside first and then exiting through the unentered outgoing doorway in the same task."
+            )
     return lines
 
 

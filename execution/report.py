@@ -1,17 +1,13 @@
 from __future__ import annotations
 
-import os
-import shutil
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Type, Union
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 from execution.game_api import HighLevelAction
 
-from python_scripts import paths
-from utils import load_parameters, log_info, parse_yes_no, sum_optional
+from utils import parse_yes_no, sum_optional
 
 
 @dataclass
@@ -24,6 +20,9 @@ class EnvironmentStepRecord:
     action_success: int
     frame_changed: bool
     reward: float = 0.0
+    accepted: bool = True
+    changed: bool = True
+    watchdog: Optional[str] = None
 
 
 @dataclass
@@ -97,13 +96,6 @@ class WorldModelDecision:
         if not self.scored:
             return None
         return max(self.predicted_similarity) - min(self.predicted_similarity)
-
-    def image_caption(self, image_index: int) -> str:
-        if image_index == 0:
-            return "current screen"
-        candidate = image_index - 1
-        caption = f"predicted after {self.candidates[candidate]}"
-        return caption + " (chosen)" if candidate == self.chosen else caption
 
     def describe(self) -> str:
         if self.choice is None:
@@ -219,10 +211,6 @@ class ExecutorReport:
         return [step for call in self.vlm_call_log for step in call.steps]
 
     @property
-    def invalid_steps(self) -> List[str]:
-        return [s.response for s in self.steps if isinstance(s, InvalidStepRecord)]
-
-    @property
     def total_input_tokens(self) -> Optional[int]:
         return sum_optional([call.input_tokens for call in self.vlm_call_log])
 
@@ -281,33 +269,6 @@ class ExecutorReport:
             lines.append(_indent(world_model_summary, "  "))
 
         return "\n".join(lines)
-
-    def _save_images(self) -> None:
-        parameters = load_parameters()
-        img_save_path = paths.executor_frames_dir(
-            parameters,
-            game=self.game,
-            executor=self.executor_name,
-            model=self.init_kwargs.get("vlm_model"),
-            task=self.task.lower(),
-        )
-        if os.path.exists(img_save_path):
-            shutil.rmtree(img_save_path)
-        os.makedirs(img_save_path)
-
-        for call_idx, entry in enumerate(self.vlm_call_log):
-            display_idx = call_idx + 1
-            for i, image in enumerate(entry.images):
-                img_path = os.path.join(img_save_path, f"{display_idx}_{i}.png")
-                plt.imshow(image)
-                plt.savefig(img_path)
-                plt.clf()
-
-    def show(self) -> str:
-        text = str(self)
-        self._save_images()
-        log_info(text)
-        return text
 
 
 def _indent(text: str, prefix: str = "      ") -> str:
@@ -370,10 +331,6 @@ class SupervisorReport:
     @property
     def executor_reports(self) -> List[ExecutorReport]:
         return [e for e in self.event_log if isinstance(e, ExecutorReport)]
-
-    @property
-    def n_invalid(self) -> int:
-        return sum(len(report.invalid_steps) for report in self.executor_reports)
 
     @property
     def supervisor_input_tokens(self) -> Optional[int]:

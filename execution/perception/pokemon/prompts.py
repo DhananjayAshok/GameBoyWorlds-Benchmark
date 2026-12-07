@@ -13,18 +13,18 @@ You are given two images:
 2. The contents of that grid cell on its own.
 
 Classify what is in the outlined cell into exactly one of these categories:
-- Ground: plain navigable ground the player can walk on, including ground with a repeating texture
+- Ground: plain navigable ground the player can walk on, including ground with a repeating texture (such as mottled or diagonal-patterned grass/lawn, paved road, speckled/pebbled cave and dungeon floor, or indoor woven/tatami mat and grid-lined tiled floor including its thin border seams) and flat horizontal-bar or step openings that interrupt a one-way ledge row so the player can walk through
 - Ground Decoration: walkable ground with small decorations on it, such as flowers or little tufts that look like tiny Digletts
-- Ledge: a ledge the player can jump down from one side
-- Obstacle: a boundary or obstacle that blocks movement and cannot be interacted with (trees, rocks, walls, fences, buildings)
-- Entrance: a door or entrance the player can walk into to enter or leave a building, cave or another area, including doorways, cave mouths, gates between routes, and the exit mats on the floor at the edge of a room
+- Ledge: a raised one-way ridge or slope along the ground that the player can hop across in one direction (such as a horizontal south-facing ledge in the bottom half of a cell or a vertical one-way ledge along the side of a cell; do not confuse with flat horizontal-bar step gaps interrupting a ledge row, which are Ground)
+- Obstacle: a solid boundary or obstacle that blocks movement from all sides and cannot be interacted with (trees, bushes, rocks, walls, fences, bollards, buildings, or a plain empty table or counter with nothing on it; never classify flat repeating ground, lawn, or indoor woven/tatami mat floor textures and their border lines as a hedge, brick wall, or obstacle, and classify one-way jumpable ground ridges as Ledge rather than a rocky cliff wall or rocky fence)
+- Entrance: a door or entrance the player can walk into to enter or leave a building, cave or another area, including doorways, arched holes or breaches in an interior wall, cave mouths, gates between routes, and the exit mats on the floor at the edge of a room
 - Water
 - Tall Grass: tall grass where wild Pokemon can appear
-- Interactable Object: an object the player can interact with (machines, computers, bookshelves, etc.)
+- Interactable Object: an object the player can interact with (machines, computers, bookshelves, or an object such as a Poke Ball, book, or item resting on a table, desk, or counter)
 - Item: an item lying on the ground that the player can pick up. An item on the ground always looks like a Poke Ball
 - NPC: a non-player character
-- Sign: a sign the player can read
-- Staircase: stairs, a ladder, or a hole in the floor that takes the player up or down to another floor or level
+- Sign: a freestanding wooden signpost or wall plaque/notice the player can read (never a flat horizontal-bar step tile interrupting a ledge row on the ground, and never a square indoor floor ladder with horizontal rungs set into a wooden or tiled floor)
+- Staircase: stairs, an indoor floor ladder (a square ladder frame with horizontal rungs set into the floor of a building, tower, or cave), or a hole in the floor that takes the player up or down to another floor or level
 - Elevator: an elevator, or the panel or floor of an elevator, that moves the player between floors
 - Special Ground Tile: a tile the player can walk on that may move them around, such as arrow or spinner tiles that push the player, ice floors the player slides across, or teleportation pads
 - Unknown: none of the above, or you cannot tell

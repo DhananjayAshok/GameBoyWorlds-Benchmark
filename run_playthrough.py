@@ -93,11 +93,14 @@ def record_harness_commit(directory: str, parameters: dict) -> None:
                    "$ENVCTL_SESSION when set, otherwise a new session on --game's playthrough task. "
                    "The server decides the start; --init_state, --env_max_steps, "
                    "--controller_variant and --save_video do not apply.")
+@click.option("--scene", default=None, type=str,
+              help="With --remote: start a new session at this start point of --game (one the server lists "
+                   "under /scenes) instead of the playthrough task.")
 def main(game, init_state, name, model, vlm_kind, strategist_vlm_model, strategist_vlm_kind,
          supervisor_vlm_model, supervisor_vlm_kind, executor_vlm_model, executor_vlm_kind,
          max_episodes, supervisor_max_steps, env_max_steps, strategist_max_new_tokens,
          supervisor_max_new_tokens, subgoal_every, report_detail, controller_variant, save_video,
-         npc_registry, override_goal, resume_run, start_checkpoint, record_dir, remote):
+         npc_registry, override_goal, resume_run, start_checkpoint, record_dir, remote, scene):
     """Play one long playthrough; re-running the same --name continues it."""
     parameters = load_parameters()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -113,7 +116,7 @@ def main(game, init_state, name, model, vlm_kind, strategist_vlm_model, strategi
         if os.environ.get("ENVCTL_SESSION"):
             environment = RemoteEnvironment.attach()
         else:
-            environment = RemoteEnvironment.open(game, run=paths.depathify(name))
+            environment = RemoteEnvironment.open(game, run=paths.depathify(name), scene=scene)
         if resume_run is not None and not environment.described.get("named_saves"):
             environment.close()
             raise click.UsageError("--resume_run needs a server with named saves (run_sandbox.sh --kind train)")

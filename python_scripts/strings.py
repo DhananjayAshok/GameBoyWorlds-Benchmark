@@ -111,7 +111,7 @@ class ExperimentName(StringFunction):
         if kwargs["embedder_load_path"] is not None:
             exp_name += f"-{depathify_legacy(kwargs['embedder_load_path'])}_"
         else:
-            exp_name += f"_"
+            exp_name += "_"
         exp_name = self.add_to_exp_name(
             exp_name,
             keys=["similarity_metric", "curiosity_module", "ocr_alpha"],
@@ -120,7 +120,7 @@ class ExperimentName(StringFunction):
         if kwargs["buffer_load_path"] is not None:
             exp_name += f"-{depathify_legacy(kwargs['buffer_load_path'])}_"
         else:
-            exp_name += f"_"
+            exp_name += "_"
         exp_name += f"{kwargs['seed']}"
         return exp_name
 

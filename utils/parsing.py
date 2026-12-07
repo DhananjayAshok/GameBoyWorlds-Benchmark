@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from utils.fundamental import depathify  # noqa: F401
 from utils.lm_inference import parse_key_value
 
 
