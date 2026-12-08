@@ -80,24 +80,24 @@ def explore_text(
         if hasattr(gmap, "_unexplored_indoor_people_count")
         else 0
     )
-    is_cleared_gym_here = (
-        gmap.is_cleared_single_door_gym(gmap.segment)
-        if hasattr(gmap, "is_cleared_single_door_gym")
-        else False
-    )
-    if edge:
-        if (
+    is_completed_1door_here = (
+        gmap.is_completed_single_door_room(gmap.segment)
+        if hasattr(gmap, "is_completed_single_door_room")
+        else (
             is_indoor_here
             and unentered == 0
             and len(doors) <= 1
             and untalked_here_cnt == 0
             and len(visits_here) > 1
             and len(gmap.current) >= 120
-            and ("gym" not in here.lower() or is_cleared_gym_here)
-        ):
+            and ("gym" not in here.lower() or (hasattr(gmap, "is_cleared_single_door_gym") and gmap.is_cleared_single_door_gym(gmap.segment)))
+        )
+    )
+    if edge:
+        if is_completed_1door_here:
             lines.append(
                 f"- {here}, where you are: single-door dead-end room already checked (0 unentered interior doors/stairs, "
-                f"enough occupants spoken to; exit via the entrance door/mat to resume exploring the corridor)."
+                f"all occupants spoken to; exit via the entrance door/mat to leave the building)."
             )
         elif is_indoor_here and unentered == 0 and len(doors) <= 1 and edge <= 16 and len(visits_here) > 1:
             lines.append(
@@ -355,23 +355,27 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"entrance door/mat."
                 )
         elif (
-            is_indoor_here
-            and unentered_here == 0
-            and len(doors_here) <= 1
-            and untalked_here == 0
-            and len(gmap.current) >= 120
-            and (
-                "gym" not in (here.name or "").lower()
-                or (
-                    hasattr(gmap, "is_cleared_single_door_gym")
-                    and gmap.is_cleared_single_door_gym(gmap.segment)
+            gmap.is_completed_single_door_room(gmap.segment)
+            if hasattr(gmap, "is_completed_single_door_room")
+            else (
+                is_indoor_here
+                and unentered_here == 0
+                and len(doors_here) <= 1
+                and untalked_here == 0
+                and len(gmap.current) >= 120
+                and (
+                    "gym" not in (here.name or "").lower()
+                    or (
+                        hasattr(gmap, "is_cleared_single_door_gym")
+                        and gmap.is_cleared_single_door_gym(gmap.segment)
+                    )
                 )
             )
         ):
             lines.append(
-                "Important: This is a single-door dead-end room with 0 unentered interior doors/stairs and >= 3 people "
-                "already spoken to. Do not spend another episode sweeping remaining corners or flavor NPCs: task the player "
-                "with walking directly to the exit mat/door to leave the room back into the corridor."
+                "Important: This is a single-door dead-end room with 0 unentered interior doors/stairs and all required "
+                "people inside already spoken to. Do not spend another episode sweeping remaining wall corners or flavor NPCs: "
+                "task the player with walking directly to the exit mat/door to leave the building."
             )
         elif is_indoor_here and unentered_here >= 1 and len(doors_here) >= 2 and not is_compact_here:
             lines.append(

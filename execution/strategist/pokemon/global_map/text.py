@@ -438,6 +438,8 @@ def classify_frontier_cells(
             or c[1] - world[2] <= EXIT_EDGE_REACH or world[3] - c[1] <= EXIT_EDGE_REACH
             for c in comp
         )
+        if on_world_edge and len(comp) >= 2:
+            is_pocket = False
         f_kind = "local_pocket" if is_pocket else "road_or_corridor_exit" if on_world_edge else "interior_frontier"
         tried = max((gmap.exit_tries.get(exit_key(si, c), 0) for c in comp), default=0)
         for c in comp:
@@ -1156,7 +1158,7 @@ def door_lines(
     if suppress_prior:
         filtered_doors = [
             d for d in doors
-            if gmap.area_label(gmap.segment, d[12]) == here_loc or d[4] is None or d[0] < 5
+            if gmap.area_label(gmap.segment, d[12]) == here_loc
         ]
         if filtered_doors:
             doors = filtered_doors

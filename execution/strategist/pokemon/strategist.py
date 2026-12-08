@@ -606,7 +606,13 @@ def _non_exhausted_segment_items(gmap: GlobalMap) -> List[Dict[str, Any]]:
         if not seg or si in gmap.merged_into:
             continue
         info = gmap.info(si)
-        if info.kind == "outdoors":
+        is_indoor_or_cave_si = (
+            (hasattr(gmap, "is_indoor_building_segment") and gmap.is_indoor_building_segment(si))
+            or info.kind in ("building", "cave")
+        )
+        if not is_indoor_or_cave_si:
+            continue
+        if hasattr(gmap, "is_completed_single_door_room") and gmap.is_completed_single_door_room(si):
             continue
         reach = gmap.reachable_cells(si)
         f_cnt = len(gmap.frontier(si, reachable=reach))
@@ -676,8 +682,17 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
     if not text or not gmap.current:
         return text
     cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
-    frontiers_here = gmap.frontier(cur_seg)
+    frontiers_here = (
+        []
+        if (hasattr(gmap, "is_completed_single_door_room") and gmap.is_completed_single_door_room(cur_seg))
+        else gmap.frontier(cur_seg)
+    )
     cur_label = gmap.area_label(cur_seg)
+    here_loc = gmap.area_label(cur_seg, (px, py))
+    multi_loc = bool(hasattr(gmap, "has_multiple_outdoor_localities") and gmap.has_multiple_outdoor_localities(cur_seg))
+    doors_by_cell = {
+        dc: d for d in gmap.reachable_door_list(cur_seg) for dc in (d.get("cells") or ())
+    }
     is_indoor_or_cave_cur = gmap.info(cur_seg).kind != "outdoors"
     non_exhausted = _non_exhausted_segment_items(gmap)
     stale_exhaust_re = re.compile(
@@ -885,7 +900,7 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
                     break
                 skip_line = True
                 break
-            if in_immediate_plan and (it["f_cnt"] > 0 or it["u_doors"] > 0 or it["u_people"] > 0):
+            if in_immediate_plan and it["si"] == cur_seg and (it["f_cnt"] > 0 or it["u_doors"] > 0 or it["u_people"] > 0):
                 if re.search(
                     r"\b(?:clear|break)\s+the\s+(?:cracked\s+)?boulder\s+in(?:side)?\b|"
                     r"\breach\s+the\s+blocked\s+staircase\s+in(?:side)?\b|"
@@ -941,6 +956,15 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
                 for d in gmap.reachable_door_list(cur_seg)
             )
             if not has_door_at_origin:
+                continue
+
+        m_area_door = re.match(r"^\s*-\s*Area\s+`?\((-?\d+),\s*(-?\d+)\)`?", line, re.IGNORECASE)
+        if m_area_door:
+            dc = (int(m_area_door.group(1)), int(m_area_door.group(2)))
+            if multi_loc and gmap.area_label(cur_seg, dc) != here_loc:
+                continue
+            d_info = doors_by_cell.get(dc)
+            if d_info is not None and d_info.get("leads_to") is not None and re.search(r"\bNOT\s+entered\s+yet\b", line, re.IGNORECASE):
                 continue
 
         out_lines.append(line)
@@ -2485,9 +2509,7 @@ class PokemonStrategist:
         here_loc = gmap.area_label(cur_seg, (px, py))
         multi_loc = bool(hasattr(gmap, "has_multiple_outdoor_localities") and gmap.has_multiple_outdoor_localities(cur_seg))
         if multi_loc:
-            local_targets = [t for t in targets if gmap.area_label(cur_seg, t["cell"]) == here_loc]
-            if local_targets:
-                targets = local_targets
+            targets = [t for t in targets if gmap.area_label(cur_seg, t["cell"]) == here_loc]
         targets.sort(
             key=lambda t: (
                 t["tier"],
@@ -3225,7 +3247,18 @@ class PokemonStrategist:
                             achievable_without_subgoals=n,
                             episode_number=n,
                         )
+                else:
+                    self.goals.edit(path, details=None, achievable_without_subgoals=n, episode_number=n)
             return
+        elif (
+            subtree.root.details
+            and gmap.info(cur_seg).kind == "outdoors"
+            and (
+                subtree.root.details.startswith("Prioritize checking major progression portals")
+                or " has already been visited and has 0 unexplored edges or unentered interior doors. Exit " in subtree.root.details
+            )
+        ):
+            self.goals.edit(path, details=None, achievable_without_subgoals=n, episode_number=n)
 
         goal_door = self._active_goal_unexhausted_door_in_area()
         if goal_door is not None:

@@ -81,10 +81,12 @@ def parse_yes_no(text: str, key: str) -> Optional[bool]:
 
 MIN_QUERIES_PER_MINUTE = 1
 
-# A timeout is a provider stall, not rate limiting, so it gets a much longer backoff; local vLLM is excluded.
+# A timeout is a provider stall, not rate limiting, so it gets a bounded per-request timeout and prompt retry; local vLLM is excluded.
+REQUEST_TIMEOUT_SECONDS = 90.0
+CONNECT_TIMEOUT_SECONDS = 20.0
 TIMEOUT_MAX_TRIES = 20
-TIMEOUT_BACKOFF_FLOOR = 60.0
-TIMEOUT_BACKOFF_CAP = 600.0
+TIMEOUT_BACKOFF_FLOOR = 5.0
+TIMEOUT_BACKOFF_CAP = 30.0
 
 
 def _is_timeout(error: Exception) -> bool:
@@ -254,7 +256,8 @@ class OpenAICompatibleAPIBase(RateLimitedAPIBase):
         return AsyncOpenAI(
             base_url=self._async_client_base_url,
             api_key=self._async_client_api_key,
-            timeout=httpx.Timeout(600.0, connect=30.0),
+            timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
+            max_retries=0,
         )
 
 
@@ -735,7 +738,10 @@ class OpenAIAPIModel(OpenAICompatibleAPIBase, APIModel):
         attempt = 0
         while True:
             try:
-                response = await client.chat.completions.create(**kwargs)
+                response = await asyncio.wait_for(
+                    client.chat.completions.create(**kwargs),
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
                 if response is None or not getattr(response, "choices", None):
                     raise ValueError(
                         f"API returned an invalid response (None/missing/empty choices): {response}"
@@ -838,7 +844,11 @@ class AnthropicModel(APIModel):
         self._async_client_api_key = api_key
 
     def _make_async_client(self) -> AsyncAnthropic:
-        return AsyncAnthropic(api_key=self._async_client_api_key)
+        return AsyncAnthropic(
+            api_key=self._async_client_api_key,
+            timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
+            max_retries=0,
+        )
 
     def get_image_input_dict(self, image: str) -> dict:
         return {
@@ -870,7 +880,10 @@ class AnthropicModel(APIModel):
         attempt = 0
         while True:
             try:
-                response = await client.messages.create(**kwargs)
+                response = await asyncio.wait_for(
+                    client.messages.create(**kwargs),
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
                 if response is None or not getattr(response, "content", None):
                     raise ValueError(
                         f"API returned an invalid response (None/missing/empty content): {response}"

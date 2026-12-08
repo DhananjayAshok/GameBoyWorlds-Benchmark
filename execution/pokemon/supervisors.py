@@ -1639,6 +1639,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if not re.search(r"\b(?:explore|reveal)\b", text or "", re.IGNORECASE):
             return None
         if (
+            hasattr(gmap, "is_completed_single_door_room")
+            and gmap.is_completed_single_door_room(cur_seg)
+        ) or (
             not unentered_doors
             and len(doors_here) <= 1
             and hasattr(gmap, "_unexplored_indoor_people_count")
@@ -2504,6 +2507,95 @@ class PokemonPlayThroughSupervisor(Supervisor):
         clean_sg = subgoal.strip().rstrip(".")
         return "Free", f"walk the exact step sequence {steps_str}; stop when: {clean_sg}"
 
+    def _pending_invited_table_object_target(
+        self,
+        subgoal: str,
+        attempts: List[str],
+        frame,
+    ) -> Optional[Tuple[Tuple[int, int], str]]:
+        if not subgoal or not self._is_plain_overworld_frame(frame):
+            return None
+        if not re.search(
+            r"\b(?:talk(?:ed|ing)?|speak(?:ing)?|spoke|people|person|npcs?|dialogue|inside|choose|pick|pok[eé]\s*ball)\b",
+            f"{subgoal} {self._task or ''}",
+            re.IGNORECASE,
+        ):
+            return None
+        recent_log = "\n".join(list(self.report.narrative[-4:]) + list(attempts[-4:]))
+        if not re.search(
+            r"\b(?:invited\s+the\s+player\s+to\s+(?:pick|choose|take)|pick\s+(?:a|one\s+of\s+the)\s+(?:starter\s+|three\s+)?(?:pok[eé]mon|pok[eé]\s*balls?)|choose\s+(?:a|one\s+of\s+the)\s+(?:starter\s+|three\s+)?(?:pok[eé]mon|pok[eé]\s*balls?)|go\s+on[.,!]?\s+pick\s+one|contained\s+in\s+these\s+balls|wait!\s+where\s+are\s+you\s+going)\b",
+            recent_log,
+            re.IGNORECASE,
+        ):
+            return None
+        if re.search(
+            r"\b(?:received\s+[a-z0-9]|chose\s+the\s+.*\bpok[eé]\s*ball\s+on\s+the\s+table|obtained\s+[a-z0-9]+\s+from)\b",
+            recent_log,
+            re.IGNORECASE,
+        ):
+            return None
+        local_kinds = self._current_local_kinds() or {}
+        ident_map = self._identified or {}
+        people_now = self._people_now() or {}
+        gmap = self._global_map()
+        place = self._current_map_place()
+        interacted_here: set = set()
+        if gmap is not None and place is not None:
+            cur_seg, cur_pos = place
+            for p_seg, p_pos in getattr(self, "_interacted_places", ()):
+                try:
+                    r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                    if r_seg == cur_seg:
+                        interacted_here.add(r_pos)
+                except Exception:  # noqa: BLE001
+                    pass
+            npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
+            if npc_reg is not None:
+                for sign in (getattr(npc_reg, "signs", None) or {}).values():
+                    try:
+                        r_seg, r_sq = gmap.resolve(sign.segment, sign.square)
+                        if r_seg == cur_seg:
+                            interacted_here.add(r_sq)
+                    except Exception:  # noqa: BLE001
+                        pass
+        else:
+            cur_pos = None
+        table_ball_cells: set = set()
+        for key, info in ident_map.items():
+            if not isinstance(key, tuple) or len(key) < 2:
+                continue
+            cell = (key[0], key[1])
+            if cell == (0, 0) or not in_bounds(cell):
+                continue
+            tag = getattr(info, "tag", None)
+            desc = str(getattr(info, "description", "") or "")
+            if tag in ("interactable object", "item") and re.search(
+                r"\b(?:poke\s*ball\s+on\s+the\s+(?:lab\s+)?table|ball\s+on\s+the\s+table|fossil\s+on\s+a\s+table)\b",
+                desc,
+                re.IGNORECASE,
+            ):
+                if cur_pos is not None and (cur_pos[0] + cell[0], cur_pos[1] + cell[1]) in interacted_here:
+                    continue
+                table_ball_cells.add(cell)
+        if not table_ball_cells:
+            return None
+        candidates: List[Tuple[int, int, Tuple[int, int]]] = []
+        for cell in sorted(table_ball_cells):
+            goals = approach_cells(local_kinds, cell, identified=ident_map, people=people_now)
+            if not goals:
+                continue
+            if (0, 0) in goals:
+                candidates.append((0, cell[0], cell))
+            else:
+                sp = shortest_path(local_kinds, (0, 0), goals, people=people_now)
+                if sp is not None:
+                    candidates.append((len(sp), cell[0], cell))
+        if not candidates:
+            return None
+        candidates.sort()
+        _, _, best_cell = candidates[0]
+        return best_cell, f"Poke Ball on the table at {best_cell}"
+
     def _decide(self, subgoal: str, attempts: List[str], frame) -> Tuple[Optional[Tuple[str, Optional[str]]], str]:
         attempts_block = ""
         effective_attempts = list(attempts)
@@ -2516,6 +2608,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
             if not any("do NOT choose Dialogue() again" in a for a in effective_attempts):
                 effective_attempts.append(warn_note)
+        invited_table_target = self._pending_invited_table_object_target(subgoal, effective_attempts, frame)
+        if invited_table_target is not None:
+            t_cell, t_desc = invited_table_target
+            invite_note = (
+                f"The NPC's dialogue just invited the player to pick a starter Poke Ball from the adjacent table — "
+                f"interact with the {t_desc} (`Interact({t_desc})`) first before walking away to talk to anyone else in the room."
+            )
+            if not any("invited the player to pick a starter Poke Ball" in a for a in effective_attempts):
+                effective_attempts.append(invite_note)
         if effective_attempts:
             attempts_block = PLAYTHROUGH_ATTEMPTS_BLOCK.replace(
                 "[ATTEMPTS]", "\n".join(f"- {attempt}" for attempt in effective_attempts))
@@ -2569,6 +2670,27 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         f"\\1{coerced[0]}({coerced[1]})",
                         str(records[-1].response),
                     )
+        if (
+            invited_table_target is not None
+            and decision is not None
+            and (
+                decision[0] == "MoveOff"
+                or (
+                    decision[0] == "Interact"
+                    and re.search(r"\b(?:person|npc|assistant|aide|clerk)\b", str(decision[1] or ""), re.IGNORECASE)
+                    and any(c[1] <= -3 for c in parse_all_cells(str(decision[1] or "")))
+                )
+            )
+        ):
+            _, t_desc = invited_table_target
+            coerced = ("Interact", t_desc)
+            decision = coerced
+            if records:
+                records[-1].response = re.sub(
+                    r"(?im)^(\s*Action\s*:\s*).*$",
+                    f"\\1{coerced[0]}({coerced[1]})",
+                    str(records[-1].response),
+                )
         self.report.event_log.extend(records)
         hook = getattr(self, "_on_event_logged", None)
         if callable(hook):
@@ -2646,6 +2768,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         executor_report = f"{result['reason']} (code {result['code']})"
         if result.get("notes") and result.get("notes") != text:
             executor_report += f": {result['notes']}"
+        if move_tag and not getattr(report, "steps", None) and result.get("reason") == "arrived":
+            executor_report += " (0 movement actions executed — already standing on the adjacent approach tile; did NOT step into the target)" 
         remaining = [f"{n + 1}. {sg}" for n, sg in enumerate(self.plan) if n > subgoal_index]
         if remaining:
             remaining_block = PLAYTHROUGH_REMAINING_SUBGOALS_BLOCK.replace(
@@ -4851,7 +4975,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
             arrived_as_asked = gmap is not None and getattr(gmap.info(a_seg), "kind", None) == "outdoors"
         else:
             named = set(re.findall(r"[a-zé]{4,}", to_label.lower())) - self.GENERIC_PLACE_WORDS
-            arrived_as_asked = any(word in subgoal.lower() for word in named)
+            arrived_as_asked = any(word in subgoal.lower() for word in named) or (
+                not named and bool(re.search(r"\b(?:outdoor|outside|beyond|next\s+(?:room|floor|area)|inside)\b", subgoal, re.IGNORECASE))
+            )
         if not arrived_as_asked:
             return None
         after_frame = self._current_frame()
@@ -4906,7 +5032,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             getattr(self, "_auto_appended_small_building_exit", False)
             or self._out_of_calls()
             or self._env_done()
-            or max(0, self._max_steps - self._calls) < 2
+            or max(0, self._max_steps - self._calls) < 1
             or self._agent_state() != AgentState.FREE_ROAM
             or self._is_in_dialogue()
         ):
@@ -4924,17 +5050,37 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if hasattr(gmap, "is_indoor_building_segment")
             else (gmap.info(cur_seg).kind == "building")
         )
-        if not is_indoor or gmap.frontier(cur_seg):
+        if not is_indoor:
             return None
-        if hasattr(gmap, "is_compact_enclosed_room") and not gmap.is_compact_enclosed_room(cur_seg):
+        interacted_here_count = 0
+        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
+            try:
+                if gmap.resolve(p_seg, p_pos)[0] == cur_seg:
+                    interacted_here_count += 1
+            except Exception:  # noqa: BLE001
+                pass
+        completed_1door = (
+            hasattr(gmap, "is_completed_single_door_room")
+            and gmap.is_completed_single_door_room(
+                cur_seg,
+                extra_interacted_count=interacted_here_count,
+            )
+        )
+        if not completed_1door and max(0, self._max_steps - self._calls) < 2:
+            return None
+        if gmap.frontier(cur_seg) and not completed_1door:
+            return None
+        if not completed_1door and hasattr(gmap, "is_compact_enclosed_room") and not gmap.is_compact_enclosed_room(cur_seg):
             return None
         seg_cells = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else {}
         walk_cells = [g for g, mc in seg_cells.items() if mc.kind == WALKABLE]
-        if not walk_cells or len(walk_cells) > 64:
+        max_walk_cells = 90 if completed_1door else 64
+        if not walk_cells or len(walk_cells) > max_walk_cells:
             return None
         w_xmin, w_xmax = min(g[0] for g in walk_cells), max(g[0] for g in walk_cells)
         w_ymin, w_ymax = min(g[1] for g in walk_cells), max(g[1] for g in walk_cells)
-        if (w_xmax - w_xmin + 1) > 10 or (w_ymax - w_ymin + 1) > 8:
+        max_w_height = 12 if completed_1door else 8
+        if (w_xmax - w_xmin + 1) > 10 or (w_ymax - w_ymin + 1) > max_w_height:
             return None
         doors_here = gmap.reachable_door_list(cur_seg)
         unentered_doors = [d for d in doors_here if d.get("leads_to") is None and d.get("cells")]

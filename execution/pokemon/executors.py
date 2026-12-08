@@ -2033,6 +2033,7 @@ class GridMoveExecutor(PolicyExecutor):
         self._last_step_taken = 0
         self._saw_cutscene_activity = False
         self._blocked_at_place: Dict[Any, List[str]] = {}
+        self._initial_gmap_lost = int(getattr(getattr(env, "_map", None), "lost", 0) or 0)
         self._last_terminated = False
         self._last_truncated = False
         super().__init__(env, task, max_steps, screen_tiles=screen_tiles, cell_kinds=cell_kinds,
@@ -2071,7 +2072,7 @@ class GridMoveExecutor(PolicyExecutor):
         gmap = getattr(self._env, "_map", None)
         if gmap is not None and (
             bool(getattr(gmap, "faded", False))
-            or int(getattr(gmap, "lost", 0) or 0) > 0
+            or int(getattr(gmap, "lost", 0) or 0) > self._initial_gmap_lost
         ):
             return True
         return False
@@ -2696,106 +2697,76 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 return target
         return target
 
+    _WARP_RE = re.compile(r"\b(?:ladder|stair(?:s|case)?|door(?:way)?s?|entrance|exit|elevator|warp|gate(?:house)?|board(?:ing)?|gangplank)\b", re.IGNORECASE)
+    _NO_WARP_RE = re.compile(r"\b(?:beside|next\s+to|near|without\s+(?:immediately\s+)?(?:entering|descending|ascending|stepping\s+onto|taking))\b", re.IGNORECASE)
+    _WARP_Q_TAGS = {"entrance", "staircase", "elevator"}
+    _ENTITY_Q_TAGS = {"interactable object", "sign", "item", "npc", "counter"} | _WARP_Q_TAGS
+
+    def _map_cell_at(self, cell: Tuple[int, int]) -> Any:
+        gmap = getattr(self._env, "_map", None)
+        if gmap is not None and getattr(gmap, "pos", None) is not None and getattr(gmap, "current", None) is not None:
+            try:
+                si, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+                return gmap.segments[si].get((px + cell[0], py + cell[1]))
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
     def _task_targets_warp(self) -> bool:
-        neg_pat = r"(?:beside|next\s+to|near|without\s+(?:immediately\s+)?(?:entering|descending|ascending|stepping\s+onto|taking))"
-        if self._subgoal and re.search(neg_pat, self._subgoal, re.IGNORECASE):
+        if any(s and self._NO_WARP_RE.search(s) for s in (self._subgoal, self._task)):
             return False
-        if re.search(neg_pat, self._task or "", re.IGNORECASE):
-            return False
-        warp_pat = r"(?:ladder|stair(?:s|case)?|door(?:way)?|entrance|exit|elevator|warp|gate(?:house)?|board(?:ing)?|gangplank)"
-        if re.search(warp_pat, self._task or "", re.IGNORECASE):
-            return True
-        if self._subgoal and re.search(warp_pat, self._subgoal, re.IGNORECASE):
-            return True
-        return False
+        return any(s and self._WARP_RE.search(s) for s in (self._task, self._subgoal, None if self._subgoal else self._episode_task))
 
     def _cell_has_raw_warp_quarter(self, cell: Tuple[int, int]) -> bool:
-        if self.identified is None:
-            return False
-        for q in ("top_left", "top_right", "bottom_left", "bottom_right"):
-            t = self.identified.get((cell[0], cell[1], q))
-            if t is not None and getattr(t, "tag", None) in ("entrance", "staircase"):
-                return True
-        return False
+        if self.identified is not None and any(
+            getattr(self.identified.get((cell[0], cell[1], q)), "tag", None) in self._WARP_Q_TAGS
+            for q in ("top_left", "top_right", "bottom_left", "bottom_right")
+        ):
+            return True
+        mc = self._map_cell_at(cell)
+        return bool(mc is not None and (set(getattr(mc, "tags", ()) or ()) & self._WARP_Q_TAGS))
 
     def _adjacent_blocked_warp_direction(self, cell: Tuple[int, int]) -> Optional[str]:
         if not self._task_targets_warp() or self.cell_kinds is None:
             return None
-        matches: List[str] = []
-        for d_name, (dx, dy) in DIRECTIONS.items():
-            nb = (cell[0] + dx, cell[1] + dy)
-            if (
-                self.cell_kinds.get(nb) != WALKABLE
-                and not _is_npc_target_cell(nb, self.identified, self._people_now())
-                and self._cell_has_raw_warp_quarter(nb)
-            ):
-                matches.append(d_name)
+        matches = [
+            d_name for d_name, (dx, dy) in DIRECTIONS.items()
+            if self.cell_kinds.get((nb := (cell[0] + dx, cell[1] + dy))) != WALKABLE
+            and not _is_npc_target_cell(nb, self.identified, self._people_now())
+            and self._cell_has_raw_warp_quarter(nb)
+        ]
         return matches[0] if len(matches) == 1 else None
 
     def _target_is_blocked_warp_or_doorway(self, target: Tuple[int, int]) -> bool:
         if _is_npc_target_cell(target, self.identified, self._people_now()):
             return False
-        if self._cell_has_raw_warp_quarter(target):
-            return True
-        return self._task_targets_warp()
+        return self._cell_has_raw_warp_quarter(target) or self._task_targets_warp()
 
     def _target_is_interactable_or_named_entity(self, target: Tuple[int, int]) -> bool:
         if _is_npc_target_cell(target, self.identified, self._people_now()):
             return True
-        if self.identified is not None:
-            for q in ("top_left", "top_right", "bottom_left", "bottom_right"):
-                t = self.identified.get((target[0], target[1], q))
-                if t is not None and getattr(t, "tag", None) in (
-                    "interactable object",
-                    "sign",
-                    "item",
-                    "npc",
-                    "counter",
-                    "entrance",
-                    "staircase",
-                    "elevator",
-                ):
-                    return True
-        gmap = getattr(self._env, "_map", None)
-        if gmap is not None and getattr(gmap, "pos", None) is not None and getattr(gmap, "current", None) is not None:
-            try:
-                si, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
-                mc = gmap.segments[si].get((px + target[0], py + target[1]))
-                if mc is not None:
-                    if getattr(mc, "kind", None) == "occupied":
-                        return True
-                    if bool(
-                        set(getattr(mc, "tags", ()) or ())
-                        & {"interactable object", "sign", "item", "npc", "counter", "entrance", "staircase", "elevator"}
-                    ):
-                        return True
-            except Exception:  # noqa: BLE001
-                pass
-        return False
+        if self.identified is not None and any(
+            getattr(self.identified.get((target[0], target[1], q)), "tag", None) in self._ENTITY_Q_TAGS
+            for q in ("top_left", "top_right", "bottom_left", "bottom_right")
+        ):
+            return True
+        mc = self._map_cell_at(target)
+        return bool(mc is not None and (getattr(mc, "kind", None) == "occupied" or (set(getattr(mc, "tags", ()) or ()) & self._ENTITY_Q_TAGS)))
 
     def _target_requires_stepping_onto_blocked_cell(self, target: Tuple[int, int]) -> bool:
         if target == (0, 0) or (self.cell_kinds is not None and self.cell_kinds.get(target) == WALKABLE):
             return False
         if self._target_is_blocked_warp_or_doorway(target) or self._target_is_interactable_or_named_entity(target):
             return False
-        task_str = (self._task or "").strip()
-        sub_str = (self._subgoal or "").strip()
-        adj_pat = r"\b(?:next\s+to|beside|in\s+front\s+of|adjacent\s+to|near|approach(?:ed|ing)?)\b"
-        if re.search(adj_pat, f"{task_str} {sub_str}", re.IGNORECASE):
+        task_str, sub_str = (self._task or "").strip(), (self._subgoal or "").strip()
+        if re.search(r"\b(?:next\s+to|beside|in\s+front\s+of|adjacent\s+to|near|approach(?:ed|ing)?)\b", f"{task_str} {sub_str}", re.IGNORECASE):
             return False
-        if re.match(
-            r"^(?:(?:walk|move|step|go|head)\s+(?:to|onto|into)\s+)?\(\s*-?\d+\s*,\s*-?\d+\s*\)\s*$",
-            task_str,
-            re.IGNORECASE,
-        ):
+        if re.match(r"^(?:(?:walk|move|step|go|head)\s+(?:to|onto|into)\s+)?\(\s*-?\d+\s*,\s*-?\d+\s*\)\s*$", task_str, re.IGNORECASE):
             return True
-        if sub_str and re.search(
+        return bool(sub_str and re.search(
             r"\b(?:to\s+stand|is\s+standing|stand(?:s|ing)?\s+(?:at|on)|step(?:ped|ping)?\s+onto|walk(?:ed|ing)?\s+.*\bonto\s+the\s+(?:invisible|dark)\s+floor)\b",
-            sub_str,
-            re.IGNORECASE,
-        ):
-            return True
-        return False
+            sub_str, re.IGNORECASE,
+        ))
 
     def _execute(self) -> int:
         self._last_terminated = False
@@ -2831,13 +2802,11 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
         blocked_warp_target = False
         blocked_exact_floor_target = False
         if target == (0, 0) or self.cell_kinds.get(target) == WALKABLE:
-            exit_dir = boundary_exit_direction(
-                self.cell_kinds, self.identified, target, global_map=gmap
+            exit_dir = (
+                boundary_exit_direction(self.cell_kinds, self.identified, target, global_map=gmap)
+                or side_door_dir
+                or self._adjacent_blocked_warp_direction(target)
             )
-            if exit_dir is None and side_door_dir is not None:
-                exit_dir = side_door_dir
-            if exit_dir is None:
-                exit_dir = self._adjacent_blocked_warp_direction(target)
             goals = {target: None}
         else:
             goals = approach_cells(self.cell_kinds, target, identified=self.identified, people=self._people_now())
@@ -2849,6 +2818,7 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 blocked_warp_target = True
             elif self._target_requires_stepping_onto_blocked_cell(target):
                 blocked_exact_floor_target = True
+            goals = {c: (None if (exit_dir or blocked_warp_target or blocked_exact_floor_target) else f) for c, f in goals.items()}
         if target == (0, 0) and exit_dir is None:
             return MOVE_OK
         before_walk_place = self._current_map_place()
@@ -2860,6 +2830,8 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 return code
         if (
             exit_dir is None
+            and not blocked_warp_target
+            and not blocked_exact_floor_target
             and target != (0, 0)
             and self._displacement != (0, 0)
             and not self._has_warped_since(before_walk_place)
@@ -2867,15 +2839,10 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             and (self._displacement == target or self._task_targets_warp())
         ):
             self._refresh_local_perception()
-            exit_dir = boundary_exit_direction(
-                self.cell_kinds, self.identified, (0, 0), global_map=gmap
-            )
+            exit_dir = boundary_exit_direction(self.cell_kinds, self.identified, (0, 0), global_map=gmap)
         if exit_dir is None and (blocked_warp_target or blocked_exact_floor_target):
             rem_step = (target[0] - self._displacement[0], target[1] - self._displacement[1])
-            for d_name, d_vec in DIRECTIONS.items():
-                if d_vec == rem_step:
-                    exit_dir = d_name
-                    break
+            exit_dir = next((d_name for d_name, d_vec in DIRECTIONS.items() if d_vec == rem_step), None)
         if (
             exit_dir is not None
             and not self._has_warped_since(before_walk_place)
@@ -2892,16 +2859,8 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
         interrupted = self._check_post_settle_interruption(state, f"at target {target}")
         if interrupted is not None:
             return interrupted
-        if (
-            blocked_exact_floor_target
-            and self._displacement != target
-            and not self._has_warped_since(before_walk_place)
-        ):
-            return self._fail(
-                MOVE_BLOCKED,
-                "move_blocked",
-                f"Blocked at {self._displacement} when trying to step onto {target}",
-            )
+        if blocked_exact_floor_target and self._displacement != target and not self._has_warped_since(before_walk_place):
+            return self._fail(MOVE_BLOCKED, "move_blocked", f"Blocked at {self._displacement} when trying to step onto {target}")
         self.report.termination_reason = "arrived"
         self.report.notes = f"Moved to the target at {target}"
         return MOVE_OK
