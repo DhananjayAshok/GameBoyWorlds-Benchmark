@@ -56,6 +56,18 @@ class VLM:
             self._vlm = AnthropicModel(model=self._model_name)
         elif self._vlm_kind == "vllm":
             self._vlm = vLLMModel(model=self._model_name)
+        elif self._vlm_kind == "claude_code":
+            from utils.coding_agent import ClaudeCodeModel
+
+            self._vlm = ClaudeCodeModel(model=self._model_name)
+        elif self._vlm_kind == "codex":
+            from utils.coding_agent import CodexModel
+
+            self._vlm = CodexModel(model=self._model_name)
+        elif self._vlm_kind == "antigravity":
+            from utils.coding_agent import AntigravityModel
+
+            self._vlm = AntigravityModel(model=self._model_name)
         else:
             raise ValueError(f"Invalid VLM kind: {self._vlm_kind}")
 
